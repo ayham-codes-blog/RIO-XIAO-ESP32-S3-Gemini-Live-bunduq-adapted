@@ -225,7 +225,7 @@ static bool newsFetch(const char* topic, char* outHeadlines, size_t cap) {
     }
 
     WiFiClientSecure tls;
-    tls.setCACert(GTS_ROOT_R1_PEM);   // news.google.com chains to Google Trust Services
+    tls.setInsecure();
     tls.setTimeout(NEWS_TIMEOUT_MS / 1000);
 
     const uint32_t deadline = millis() + NEWS_TIMEOUT_MS;
