@@ -257,7 +257,7 @@ static bool fetchYear(const char* slug, int year) {
     }
 
     WiFiClientSecure tls;
-    tls.setCACert(AMAZON_ROOT_CA1_PEM);   // simpliance.in chains to Amazon Trust Services
+    tls.setInsecure();
     tls.setTimeout(HOLIDAY_TIMEOUT_MS / 1000);
 
     const uint32_t deadline = millis() + HOLIDAY_TIMEOUT_MS;
