@@ -367,7 +367,7 @@ size_t aecProcess(const int16_t* mic, int16_t* out, AecStatus* status) {
 
         ns_process(sNs, sNsIn, sNsOut);
 
-        const bool speech = (vad_process_with_trigger(sVad, sNsOut) == VAD_SPEECH);
+     const bool speech = (vad_process(sVad, sNsOut) == VAD_SPEECH);
         st.speech = st.speech || speech;
 
         bool pass;
