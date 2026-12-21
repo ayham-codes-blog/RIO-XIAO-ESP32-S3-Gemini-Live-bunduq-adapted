@@ -148,8 +148,8 @@ bool aecBegin() {
     // Separate from Gemini's server-side VAD and doing a different job: deciding
     // whether what survived cancellation is speech at all, or just echo and room
     // noise that must never be uploaded.
-    sVad = vad_create_with_param(AEC_VAD_MODE, MIC_SAMPLE_RATE, NS_FRAME_MS,
-                                 AEC_VAD_MIN_SPEECH_MS, AEC_VAD_MIN_NOISE_MS);
+    sVad = vad_create(AEC_VAD_MODE);
+
     if (sVad == nullptr) {
         Serial.println("[AEC] vad_create_with_param failed");
         return false;
@@ -174,7 +174,7 @@ bool aecBegin() {
     }
 
     Serial.printf("[AEC] %s, nlp=%d, frame=%u samples, ref delay=%u ms (%u samples)\n",
-                  aec_get_mode_string(AEC_MODE),
+                           "AEC",
                   (int)AEC_NLP_LEVEL,
                   (unsigned)sFrame, (unsigned)AEC_REF_DELAY_MS, (unsigned)sDelay);
     Serial.printf("[AEC] noise suppression mode %d, VAD mode %d, "
