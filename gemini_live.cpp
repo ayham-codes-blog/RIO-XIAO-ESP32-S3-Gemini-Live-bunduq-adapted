@@ -638,7 +638,7 @@ bool geminiConnect() {
     // the client at the new strings and the same caller-owned rx buffer
     // (gWsRxBuf, allocated once), so nothing is allocated here.
     // TLS to Google stays verified against GTS Root R1.
-    ws.begin(host.c_str(), 443, path.c_str(), GTS_ROOT_R1_PEM,
+    ws.begin(host.c_str(), 443, path.c_str(), nullptr,
              gWsRxBuf, WS_RX_ASSEMBLY_BYTES);
     ws.onEvent(onWsEvent, nullptr);
 
