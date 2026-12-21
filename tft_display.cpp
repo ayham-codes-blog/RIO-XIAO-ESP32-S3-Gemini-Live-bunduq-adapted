@@ -10,6 +10,8 @@
 #include <string.h>
 #include <esp_random.h>
 #include <esp_heap_caps.h>
+#include <driver/gpio.h>
+#include <esp_rom_sys.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -17,16 +19,30 @@
 
 // =============================================================================
 // Bunduq ST7789 face. Self-contained: own minimal ST7789 driver (so SPI mode 0,
-// 40 MHz, BGR and "no inversion" are exactly the settings that were proven on
-// this panel), a 153 KB PSRAM framebuffer drawn with Adafruit_GFX primitives, and
+// BGR and "no inversion" are exactly the settings that were proven on this
+// panel), a 153 KB PSRAM framebuffer drawn with Adafruit_GFX primitives, and
 // dirty-rectangle pushes so only the part of the screen that changed goes over SPI.
 //
 // Wiring/settings (from bunduq_config.h): MOSI=12 SCLK=48 DC=47 RST=3 BL=39,
-// CS tied to GND, 320x240 landscape (MADCTL 0x28 = MV + BGR), 65% backlight.
+// CS tied to GND, 320x240 landscape (MADCTL 0x28 = MV + BGR).
+//
+// Stability settings ported from the working Xiaozhi-Gemini build
+// (gemini_app.cc / gemini_config.h):
+//   * hardware reset of the panel (RST low 50 ms, high 150 ms, busy-wait) as
+//     early as user code can run, BEFORE the panel is initialised, and never
+//     again after that (a later reset would wipe the init)
+//   * backlight 65 %
+//   * SPI at 20 MHz: with CS tied to GND a single missed or extra clock edge
+//     during a Wi-Fi burst shifts the byte framing and the panel is never
+//     re-synchronised, so the bus runs at half speed for margin
 // =============================================================================
 
 static const int SW = BUNDUQ_TFT_W;
 static const int SH = BUNDUQ_TFT_H;
+
+// Fixed here (they do not follow bunduq_config.h)
+static const uint32_t kSpiHz        = 20000000;   // 20 MHz
+static const uint8_t  kBacklightPct = 65;         // GEMINI_BACKLIGHT_PERCENT
 
 // ---- colours: RGB565, byte-swapped so the framebuffer can be sent as-is --------
 static inline uint16_t C(uint8_t r, uint8_t g, uint8_t b) {
@@ -56,6 +72,7 @@ static inline uint16_t C(uint8_t r, uint8_t g, uint8_t b) {
 #define LOG_COLS     25
 #define SUB_COLS     25                 // text size 2 = 12 px/char -> 300 px
 #define SUB_BUF      192
+#define STATUS_COLS  26                 // text size 2 = 12 px/char -> 312 px
 #define MUS_TITLE_MAX 64
 #define MUS_SCROLL_MS 40                // ms per pixel of marquee travel
 #define MUS_GAP       60
@@ -68,9 +85,10 @@ static inline uint16_t C(uint8_t r, uint8_t g, uint8_t b) {
 // ST7789 low level
 // =============================================================================
 static SPIClass     sSpi(HSPI);
-static SPISettings  sSpiSet(BUNDUQ_TFT_SPI_HZ, MSBFIRST, SPI_MODE0);   // mode 0 @ 40 MHz
+static SPISettings  sSpiSet(kSpiHz, MSBFIRST, SPI_MODE0);   // mode 0 @ 20 MHz
 static bool         sResetDone = false;
 static bool         sBlReady   = false;
+static bool         sCtorReset = false;   // panel already reset by the early constructor
 
 static inline void dcCmd()  { digitalWrite(BUNDUQ_TFT_DC, LOW);  }
 static inline void dcData() { digitalWrite(BUNDUQ_TFT_DC, HIGH); }
@@ -88,6 +106,29 @@ static void tftWindow(int x0, int y0, int x1, int y1) {
     dcData();
 }
 
+// Hardware-reset the ST7789 (port of PulseLcdReset() from gemini_app.cc).
+// CS is tied to GND on this TFT, so only the RST pin can bring the panel back to
+// a known state. Busy-wait delays (esp_rom_delay_us) so it also works before the
+// FreeRTOS scheduler is running.
+static void lcdHardReset() {
+    const gpio_num_t rst = (gpio_num_t)BUNDUQ_TFT_RST;   // GPIO 3
+    gpio_reset_pin(rst);                  // take the pad back as a plain GPIO
+    gpio_set_direction(rst, GPIO_MODE_OUTPUT);
+    gpio_set_level(rst, 0);
+    esp_rom_delay_us(50 * 1000);          // RST low 50 ms
+    gpio_set_level(rst, 1);
+    esp_rom_delay_us(150 * 1000);         // RST high 150 ms: panel finishes its internal reset
+}
+
+// Hardware-reset the panel as early as user code can run: before app_main and
+// before any Arduino object exists (constructor priority 101, same as the
+// working build). It must not run later than panel init: once the panel has been
+// initialised, a reset would wipe orientation, colour order and display-on.
+__attribute__((constructor(101))) static void tftCtorReset() {
+    lcdHardReset();
+    sCtorReset = true;
+}
+
 void tftEarlyReset() {
     if (sResetDone) {
         return;
@@ -102,13 +143,11 @@ void tftEarlyReset() {
     pinMode(BUNDUQ_TFT_DC, OUTPUT);
     digitalWrite(BUNDUQ_TFT_DC, HIGH);
 
+    if (!sCtorReset) {
+        lcdHardReset();                    // constructor did not run: pulse now (still before panel init)
+    }
     pinMode(BUNDUQ_TFT_RST, OUTPUT);
     digitalWrite(BUNDUQ_TFT_RST, HIGH);
-    delay(5);
-    digitalWrite(BUNDUQ_TFT_RST, LOW);
-    delay(BUNDUQ_RESET_PULSE_LOW_MS);      // 50 ms
-    digitalWrite(BUNDUQ_TFT_RST, HIGH);
-    delay(BUNDUQ_RESET_PULSE_HIGH_MS);     // 150 ms
 }
 
 void tftSetBacklight(uint8_t percent) {
@@ -257,6 +296,9 @@ struct State {
     uint16_t    subLen;
     uint32_t    subUntil;
     bool        subFromRio;
+
+    char        status[STATUS_COLS + 1];     // progress caption ("Connecting WiFi...")
+    uint32_t    statusUntil;
 
     bool        musicOn;
     char        musicTitle[MUS_TITLE_MAX];
@@ -513,6 +555,11 @@ static void drawCaption(const State& S) {
     }
 }
 
+/** Progress caption at the bottom of the screen ("Connecting WiFi..." etc.). */
+static void drawStatus(const State& S) {
+    drawTextCentered(STRIP_Y + 4, 2, C(191, 230, 255), S.status);
+}
+
 static void drawMusicStrip(const State& S, uint32_t now) {
     const int textW = (int)strlen(S.musicTitle) * 12;
     const int availW = SW - MUS_X - 6;
@@ -576,7 +623,7 @@ static void tftTask(void*) {
     uint32_t nextBlink = lastMs + 1500, nextGlance = lastMs + 1200;
     Rect     prevInk;
     bool     first = true;
-    uint8_t  blNow = BUNDUQ_BACKLIGHT_PERCENT;
+    uint8_t  blNow = kBacklightPct;
 
     for (;;) {
         const uint32_t now = millis();
@@ -617,6 +664,9 @@ static void tftTask(void*) {
         const bool splashOn = (now - sBootAt) < SPLASH_MS;
         const bool textOn   = S.textUntil == STICKY || (S.textUntil != 0 && (int32_t)(S.textUntil - now) > 0);
         const bool subOn    = S.subUntil != 0 && (int32_t)(S.subUntil - now) > 0 && S.subLen > 0;
+        const bool statusOn = S.status[0] != '\0'
+                              && (S.statusUntil == STICKY
+                                  || (S.statusUntil != 0 && (int32_t)(S.statusUntil - now) > 0));
         const bool musOn    = S.musicOn && !subOn;
         const bool toolOn   = S.toolArmed;
         const bool radio    = S.musicOn && S.mode == OLED_MODE_IDLE;
@@ -629,7 +679,7 @@ static void tftTask(void*) {
         }
 
         // ---- backlight: dim in SLEEP ----
-        const uint8_t blWant = (S.mode == OLED_MODE_SLEEP) ? 12 : BUNDUQ_BACKLIGHT_PERCENT;
+        const uint8_t blWant = (S.mode == OLED_MODE_SLEEP) ? 12 : kBacklightPct;
         if (blWant != blNow) {
             tftSetBacklight(blWant);
             blNow = blWant;
@@ -704,6 +754,8 @@ static void tftTask(void*) {
 
             if (subOn) {
                 drawCaption(S);
+            } else if (statusOn) {
+                drawStatus(S);
             } else if (S.pomoDone) {
                 if ((now / 500) & 1) drawTextCentered(190, 4, C(0x3D, 0xB8, 0xFF), "TIME UP!");
             } else if (musOn) {
@@ -766,7 +818,7 @@ bool oledBegin() {
         digitalWrite(BUNDUQ_TFT_BL, HIGH);
     } else {
         sBlReady = true;
-        tftSetBacklight(BUNDUQ_BACKLIGHT_PERCENT);
+        tftSetBacklight(kBacklightPct);
     }
 
     sBootAt   = millis();
@@ -781,7 +833,7 @@ bool oledBegin() {
     }
 
     Serial.printf("[TFT] ST7789 %dx%d live: SPI mode 0 @ %d MHz, BGR, backlight %d%%\n",
-                  SW, SH, (int)(BUNDUQ_TFT_SPI_HZ / 1000000), BUNDUQ_BACKLIGHT_PERCENT);
+                  SW, SH, (int)(kSpiHz / 1000000), (int)kBacklightPct);
     return true;
 }
 
@@ -860,6 +912,30 @@ void oledSetNet(bool up) {
         sState.netUp = up;
         xSemaphoreGive(sLock);
     }
+}
+
+/**
+ * One-line progress caption at the bottom of the screen, under the eyes
+ * ("Connecting WiFi...", "WiFi OK", "Connecting Live...", "Listening").
+ * holdMs = 0 keeps it until the next call; nullptr / "" clears it.
+ * Live subtitles, the boot log and the splash take priority while they show.
+ */
+void tftStatus(const char* text, uint32_t holdMs) {
+    if (!sReady) {
+        return;
+    }
+    if (xSemaphoreTake(sLock, pdMS_TO_TICKS(10)) != pdTRUE) {
+        return;
+    }
+    if (text == nullptr || *text == '\0') {
+        sState.status[0]    = '\0';
+        sState.statusUntil  = 0;
+    } else {
+        strncpy(sState.status, text, STATUS_COLS);
+        sState.status[STATUS_COLS] = '\0';
+        sState.statusUntil = (holdMs == 0) ? STICKY : millis() + holdMs;
+    }
+    xSemaphoreGive(sLock);
 }
 
 // ---- Pomodoro ----------------------------------------------------------------
