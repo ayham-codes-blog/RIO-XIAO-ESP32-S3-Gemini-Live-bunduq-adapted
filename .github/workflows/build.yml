@@ -69,7 +69,8 @@ jobs:
           rm -rf ~/Arduino/libraries/arduino-libhelix ~/Arduino/libraries/minimp3
           git clone --depth 1 https://github.com/pschatzmann/arduino-libhelix.git ~/Arduino/libraries/arduino-libhelix
           git clone --depth 1 https://github.com/lieff/minimp3.git ~/Arduino/libraries/minimp3
-
+          rm -f ~/Arduino/libraries/minimp3/*.c
+       
           arduino-cli core list
           arduino-cli lib list
 
