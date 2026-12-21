@@ -6,7 +6,7 @@ name: Build firmware
 # Required repository secrets (Settings > Secrets and variables > Actions):
 #   WIFI_SSID, WIFI_PASSWORD, BUNDUQ_WORKER_URL, BUNDUQ_DEVICE_TOKEN
 # Optional repository variable:
-#   ESP32_CORE_VERSION  (e.g. 3.3.0) to pin the Arduino-ESP32 core.
+#   ESP32_CORE_VERSION  (default: 3.2.0) to pin the Arduino-ESP32 core.
 #
 # NOTE: secrets are compiled into the binary. Keep the repository private and
 # treat the firmware artifact as sensitive.
@@ -28,8 +28,8 @@ concurrency:
 env:
   SKETCH_NAME: rio_assistant
   FQBN: esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,PartitionScheme=huge_app,CDCOnBoot=cdc
-  ESP32_INDEX_URL: https://espressif.github.io/arduino-esp32/package_esp32_index.json
-  ESP32_CORE_VERSION: ${{ vars.ESP32_CORE_VERSION }}
+  ESP32_INDEX_URL: https://github.io
+  ESP32_CORE_VERSION: ${{ vars.ESP32_CORE_VERSION || '3.2.0' }}
   FLASH_OFFSET: "0x780000"
   # Strict limit: firmware.bin must be smaller than this many bytes.
   MAX_FIRMWARE_BYTES: "8000000"
@@ -52,7 +52,7 @@ jobs:
           path: |
             ~/.arduino15
             ~/Arduino/libraries
-          key: arduino-${{ runner.os }}-${{ env.ESP32_CORE_VERSION || 'latest' }}-${{ hashFiles('.github/workflows/build.yml') }}
+          key: arduino-${{ runner.os }}-${{ env.ESP32_CORE_VERSION }}-${{ hashFiles('.github/workflows/build.yml') }}
 
       - name: Install ESP32 core and libraries
         run: |
@@ -61,18 +61,15 @@ jobs:
           arduino-cli config add board_manager.additional_urls "$ESP32_INDEX_URL"
           arduino-cli core update-index
 
-          if [ -n "${ESP32_CORE_VERSION:-}" ]; then
-            arduino-cli core install "esp32:esp32@${ESP32_CORE_VERSION}"
-          else
-            arduino-cli core install esp32:esp32
-          fi
+          arduino-cli core install "esp32:esp32@${ESP32_CORE_VERSION}"
 
           arduino-cli lib install "ArduinoJson"
           arduino-cli lib install "Adafruit GFX Library"
           mkdir -p ~/Arduino/libraries
-          git clone --depth 1 https://github.com/pschatzmann/arduino-libhelix.git ~/Arduino/libraries/arduino-libhelix
-          git clone --depth 1 https://github.com/lieff/minimp3.git ~/Arduino/libraries/minimp3
-       
+          rm -rf ~/Arduino/libraries/arduino-libhelix ~/Arduino/libraries/minimp3
+          git clone --depth 1 https://github.com ~/Arduino/libraries/arduino-libhelix
+          git clone --depth 1 https://github.com ~/Arduino/libraries/minimp3
+
           arduino-cli core list
           arduino-cli lib list
 
@@ -191,3 +188,4 @@ jobs:
           path: firmware.bin
           if-no-files-found: error
           retention-days: 30
+          
