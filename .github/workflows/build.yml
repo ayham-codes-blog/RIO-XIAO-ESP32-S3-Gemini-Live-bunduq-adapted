@@ -71,7 +71,8 @@ jobs:
           arduino-cli lib install "Adafruit GFX Library"
           mkdir -p ~/Arduino/libraries
           git clone --depth 1 https://github.com/pschatzmann/arduino-libhelix.git ~/Arduino/libraries/arduino-libhelix
-
+          git clone --depth 1 https://github.com/lieff/minimp3.git ~/Arduino/libraries/minimp3
+       
           arduino-cli core list
           arduino-cli lib list
 
