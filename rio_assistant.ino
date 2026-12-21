@@ -45,6 +45,12 @@ void tftStatus(const char* text, uint32_t holdMs);
 // not follow BUNDUQ_WIFI_TX_QDBM from config.
 #define GOLD_WIFI_TX_QDBM  58
 
+// On-screen "Mic RMS: <val>" caption after Listening starts.
+#define MIC_CAPTION_DELAY_MS   300     // let netTask's "Listening" caption land first
+#define MIC_CAPTION_HOLD_MS    3000    // how long each Mic RMS caption stays up
+#define MIC_CAPTION_ARM_MS     15000   // speech-level update is armed this long
+#define MIC_CAPTION_SPEECH_RMS 50.0f   // frame RMS above this counts as speech
+
 static std::atomic<uint32_t> sMutedChunks(0);
 static std::atomic<bool>     sSleeping(false);    // mic not uploaded, speaker silent
 static std::atomic<bool>     sDropReply(false);   // discard the rest of this reply
@@ -287,6 +293,13 @@ static void micTask(void* arg) {
     uint8_t  lastState = CONV_BOOT;
 #endif
 
+    // "Mic RMS" on-screen caption state (see MIC_CAPTION_* above)
+    uint8_t  capPrevConv    = CONV_BOOT;
+    uint32_t capShowAt      = 0;       // first caption is due at this time
+    uint32_t capArmedUntil  = 0;       // speech-level update armed until this time
+    bool     capFirstShown  = false;
+    bool     capSpeechShown = false;
+
     for (;;) {
         size_t got = 0;
         while (got < frame) {
@@ -330,6 +343,36 @@ static void micTask(void* arg) {
         }
 
         audioApplyGain(clean, cleanN, MIC_GAIN_FACTOR);
+
+        // ---- on-screen "Mic RMS: <val>" (level of exactly what gets uploaded) ----
+        {
+            const uint32_t capNow  = millis();
+            const uint8_t  capConv = gConv.load();
+            if (capConv == CONV_LISTENING && capPrevConv != CONV_LISTENING) {
+                capShowAt      = capNow + MIC_CAPTION_DELAY_MS;
+                capArmedUntil  = capNow + MIC_CAPTION_ARM_MS;
+                capFirstShown  = false;
+                capSpeechShown = false;
+            }
+            capPrevConv = capConv;
+
+            if (capConv == CONV_LISTENING && capArmedUntil != 0
+                && (int32_t)(capArmedUntil - capNow) > 0) {
+                const float capRms = audioRms(clean, cleanN);
+                char cap[28];
+                if (!capFirstShown) {
+                    if ((int32_t)(capNow - capShowAt) >= 0) {
+                        snprintf(cap, sizeof(cap), "Mic RMS: %d", (int)capRms);
+                        tftStatus(cap, MIC_CAPTION_HOLD_MS);
+                        capFirstShown = true;
+                    }
+                } else if (!capSpeechShown && capRms > MIC_CAPTION_SPEECH_RMS) {
+                    snprintf(cap, sizeof(cap), "Mic RMS: %d", (int)capRms);
+                    tftStatus(cap, MIC_CAPTION_HOLD_MS);
+                    capSpeechShown = true;
+                }
+            }
+        }
 
         memcpy(accum + accumN, clean, cleanN * sizeof(int16_t));
         accumN += cleanN;

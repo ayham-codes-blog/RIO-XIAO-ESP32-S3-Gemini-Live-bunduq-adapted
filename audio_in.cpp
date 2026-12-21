@@ -11,9 +11,18 @@
 static i2s_chan_handle_t rx_chan = NULL;
 
 // Per-slot right shift applied to each 32-bit word before summing L + R.
-#ifndef MIC_STEREO_SHIFT
-#define MIC_STEREO_SHIFT 14
-#endif
+//
+// The INMP441 sends a 24-bit sample left-justified in the 32-bit slot, so a
+// plain 16-bit conversion would be >> 16. A SMALLER shift is LOUDER:
+//   >> 14 = +0 dB (previous value, too quiet for normal room speech)
+//   >> 12 = +12 dB
+//   >> 11 = +18 dB
+// convertFrame() clips to int16, so a loud close-talker cannot wrap around.
+//
+// Forced here (#undef) so a stale MIC_STEREO_SHIFT in config.h cannot silently
+// win; the boot log line "[MIC] ... shift N" shows the value actually in use.
+#undef MIC_STEREO_SHIFT
+#define MIC_STEREO_SHIFT 12
 
 // 32-bit staging area for the DMA read, interleaved L,R,L,R,...
 // File-static: audioInRead() is only called from one task at a time

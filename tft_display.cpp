@@ -32,16 +32,19 @@
 //     early as user code can run, BEFORE the panel is initialised, and never
 //     again after that (a later reset would wipe the init)
 //   * backlight 65 %
-//   * SPI at 20 MHz: with CS tied to GND a single missed or extra clock edge
+//   * SPI at 12 MHz: with CS tied to GND a single missed or extra clock edge
 //     during a Wi-Fi burst shifts the byte framing and the panel is never
-//     re-synchronised, so the bus runs at half speed for margin
+//     re-synchronised, so the bus runs well below the panel's limit for margin
+//   * a tiny non-destructive register refresh (SLPOUT, INVOFF, MADCTL, DISPON;
+//     NO hardware reset) on wake from SLEEP and every REG_REFRESH_MS while the
+//     eyes are showing, so a corrupted panel register heals by itself
 // =============================================================================
 
 static const int SW = BUNDUQ_TFT_W;
 static const int SH = BUNDUQ_TFT_H;
 
 // Fixed here (they do not follow bunduq_config.h)
-static const uint32_t kSpiHz        = 20000000;   // 20 MHz
+static const uint32_t kSpiHz        = 12000000;   // 12 MHz
 static const uint8_t  kBacklightPct = 65;         // GEMINI_BACKLIGHT_PERCENT
 
 // ---- colours: RGB565, byte-swapped so the framebuffer can be sent as-is --------
@@ -67,6 +70,7 @@ static inline uint16_t C(uint8_t r, uint8_t g, uint8_t b) {
 #define T_TOOL            1400
 #define SUB_HOLD_MS       4500
 #define POMO_DONE_HOLD_MS 30000
+#define REG_REFRESH_MS    3000          // panel register self-heal period
 
 #define LOG_LINES    8
 #define LOG_COLS     25
@@ -85,7 +89,7 @@ static inline uint16_t C(uint8_t r, uint8_t g, uint8_t b) {
 // ST7789 low level
 // =============================================================================
 static SPIClass     sSpi(HSPI);
-static SPISettings  sSpiSet(kSpiHz, MSBFIRST, SPI_MODE0);   // mode 0 @ 20 MHz
+static SPISettings  sSpiSet(kSpiHz, MSBFIRST, SPI_MODE0);   // mode 0 @ 12 MHz
 static bool         sResetDone = false;
 static bool         sBlReady   = false;
 static bool         sCtorReset = false;   // panel already reset by the early constructor
@@ -277,6 +281,24 @@ static bool panelInit() {
     sSpi.endTransaction();
     delay(20);
     return true;
+}
+
+// Non-destructive register refresh. NO hardware reset, NO SWRESET, NO RAM or
+// framebuffer change: it only re-states the four settings the panel must hold,
+// so a register that got corrupted by a bus glitch is restored in place.
+// Only called from tftTask between frames, i.e. when the SPI bus is idle (the
+// render task is the only SPI user once oledBegin() has returned).
+static void tftRefreshRegs() {
+    sSpi.beginTransaction(sSpiSet);
+    tftCmd(0x11);                                           // SLPOUT (ignored if already awake)
+    sSpi.endTransaction();
+    vTaskDelay(pdMS_TO_TICKS(6));                           // panel wants >= 5 ms after SLPOUT
+
+    sSpi.beginTransaction(sSpiSet);
+    tftCmd(0x20);                                           // INVOFF
+    tftCmd(0x36); tftData(0x28);                            // MADCTL: MV + BGR
+    tftCmd(0x29);                                           // DISPON
+    sSpi.endTransaction();
 }
 
 // =============================================================================
@@ -624,6 +646,9 @@ static void tftTask(void*) {
     Rect     prevInk;
     bool     first = true;
     uint8_t  blNow = kBacklightPct;
+    OledEyeMode prevMode      = OLED_MODE_IDLE;   // for wake-from-SLEEP detection
+    bool        wakeRefresh   = false;            // register refresh owed after waking
+    uint32_t    lastRegRefresh = lastMs;          // last panel register refresh
 
     for (;;) {
         const uint32_t now = millis();
@@ -773,6 +798,20 @@ static void tftTask(void*) {
             pushRect(fb.dirty);
         }
         prevInk = fb.ink;
+
+        // ---- panel register self-heal (SPI is idle here: the frame is pushed) ----
+        // Owed after waking from SLEEP, and then every REG_REFRESH_MS while the
+        // eyes (not the splash / boot log) are on screen. No reset, no RAM write.
+        if (prevMode == OLED_MODE_SLEEP && S.mode != OLED_MODE_SLEEP) {
+            wakeRefresh = true;
+        }
+        prevMode = S.mode;
+        if (!splashOn && !textOn
+            && (wakeRefresh || (uint32_t)(now - lastRegRefresh) >= REG_REFRESH_MS)) {
+            tftRefreshRegs();
+            wakeRefresh    = false;
+            lastRegRefresh = millis();
+        }
 
         sFrameCount++;
         if (now - sFpsStamp >= 1000) {
