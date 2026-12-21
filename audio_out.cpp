@@ -1,21 +1,25 @@
 #include "audio_out.h"
 #include "config.h"
+#include "tft_display.h"    // tftNoteOutput(): eyes follow the output level
 #include <math.h>
+
+// MAX98357A on I2S_NUM_1. Same code path as RIO, with two Bunduq changes:
+//   1. SPK_VOLUME_PERCENT caps every sample written to the amp (65%).
+//   2. AMP_MUTE_ENABLE is 0 (SD is wired to 3V3), so the amp-mute functions
+//      compile down to no-ops and audioOutAmpIsOn() is always true.
+
+#ifndef SPK_VOLUME_PERCENT
+#define SPK_VOLUME_PERCENT 100
+#endif
 
 static i2s_chan_handle_t tx_chan = NULL;
 
 // Mono -> stereo staging buffer, internal RAM (DMA-reachable).
 // 512 mono samples -> 1024 stereo samples -> 2048 bytes.
-//
-// File-static rather than on the stack: spkTask has a modest stack and is the
-// only runtime caller of the write paths, so a shared buffer is safe here.
 #define STAGE_MONO_SAMPLES 512
 static int16_t stage[STAGE_MONO_SAMPLES * 2];
 static int16_t silence[STAGE_MONO_SAMPLES];
 
-// Amplifier shutdown line. `ampReady` guards the pinMode so the call is cheap
-// enough to sit on the write path; `ampOn` mirrors the pin so a no-change
-// request costs a comparison rather than a GPIO write plus a settling delay.
 static bool ampOn    = false;
 static bool ampReady = false;
 
@@ -41,8 +45,6 @@ void audioOutAmpSet(bool on) {
     digitalWrite(AMP_SD_PIN, on ? HIGH : LOW);
     ampOn = on;
     if (on) {
-        // Only on the rising edge, and only ever once per turn: the part is not
-        // driving the speaker yet, so samples written now would be clipped.
         delay(AMP_UNMUTE_SETTLE_MS);
     }
 #else
@@ -63,20 +65,12 @@ bool audioOutBegin() {
         return true;
     }
 
-    // Before the channel is enabled, not after. BCLK starting is what makes the
-    // amplifier thump, so it has to start into a part that is already shut down.
-    audioOutAmpBegin();
+    audioOutAmpBegin();   // no-op on Bunduq (SD tied to 3V3)
 
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_1, I2S_ROLE_MASTER);
     chan_cfg.auto_clear    = true;   // emit zeros on underrun rather than repeating the last buffer
-    // 4 * 360 = 1440 frames = 60 ms @ 24 kHz.
-    //
-    // Halved from 120 ms for full duplex. i2s_channel_write blocks until the DMA
-    // accepts, so this queue runs near full during playback and its depth IS the
-    // dominant term in AEC_REF_DELAY_MS — and the part that swings, since it
-    // starts empty at the top of each reply. A shorter queue means a smaller and
-    // steadier delay for the canceller to track, and less end-to-end latency.
-    // Going much below this risks underruns when spkTask is preempted.
+    // 4 * 360 = 1440 frames = 60 ms @ 24 kHz. Unchanged from RIO: this depth is
+    // the dominant term in AEC_REF_DELAY_MS.
     chan_cfg.dma_desc_num  = 4;
     chan_cfg.dma_frame_num = 360;
 
@@ -122,8 +116,9 @@ bool audioOutBegin() {
         return false;
     }
 
-    Serial.printf("[SPK] I2S1 STD TX live @ %d Hz on BCLK=%d WS=%d DOUT=%d\n",
-                  SPK_SAMPLE_RATE, I2S_SPK_BCLK_PIN, I2S_SPK_LRC_PIN, I2S_SPK_DIN_PIN);
+    Serial.printf("[SPK] I2S1 STD TX live @ %d Hz on BCLK=%d WS=%d DOUT=%d, volume cap %d%%\n",
+                  SPK_SAMPLE_RATE, I2S_SPK_BCLK_PIN, I2S_SPK_LRC_PIN, I2S_SPK_DIN_PIN,
+                  SPK_VOLUME_PERCENT);
     return true;
 }
 
@@ -132,13 +127,7 @@ size_t audioOutWriteMono(const int16_t* mono, size_t samples, uint32_t timeoutMs
         return 0;
     }
 
-    // Safety net, not the primary hook. spkTask unmutes explicitly before it
-    // pushes the AEC reference (see spkTask), so on the runtime path this is
-    // already a no-op. It exists so that every other writer — the bring-up tone,
-    // the loopback, the BRINGUP_AEC noise task — is audible without each one
-    // having to remember the amp, which is exactly the kind of omission that
-    // makes a bring-up mode look like broken wiring.
-    audioOutAmpSet(true);
+    audioOutAmpSet(true);   // no-op on Bunduq
 
     size_t done = 0;
     while (done < samples) {
@@ -147,9 +136,15 @@ size_t audioOutWriteMono(const int16_t* mono, size_t samples, uint32_t timeoutMs
             n = STAGE_MONO_SAMPLES;
         }
 
+        tftNoteOutput(mono + done, n);   // pre-cap level for the eyes (speech, music, chime)
+
         for (size_t i = 0; i < n; i++) {
-            int16_t s = mono[done + i];
-            stage[2 * i]     = s;   // left
+            int32_t v = mono[done + i];
+#if SPK_VOLUME_PERCENT < 100
+            v = (v * SPK_VOLUME_PERCENT) / 100;   // volume cap, applied to every writer
+#endif
+            int16_t s = (int16_t)v;
+            stage[2 * i]     = s;   // left (the only slot the amp plays with SD at 3V3)
             stage[2 * i + 1] = s;   // right
         }
 

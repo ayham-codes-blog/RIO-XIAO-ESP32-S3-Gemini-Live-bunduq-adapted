@@ -1,4 +1,5 @@
 #include "music.h"
+#include "gemini_live.h"   // bunduqRadioPlayUrl()
 #include "jiosaavn.h"
 #include "mp4aac.h"
 #include "app_state.h"
@@ -9,31 +10,47 @@
 
 #include <WiFiClient.h>
 #include <esp_heap_caps.h>
+#include <esp_http_client.h>
+#include <esp_crt_bundle.h>
 #include <atomic>
+
+// MP3 decoder for radio: single header from github.com/lieff/minimp3
+#define MINIMP3_ONLY_MP3
+#define MINIMP3_IMPLEMENTATION
+#include "minimp3.h"
+
+#define RADIO_URL_MAX      320
+#define RADIO_IN_BYTES     (16 * 1024)
+#define RADIO_OUT_SAMPLES  4096
+#define RADIO_MAX_RETRIES  3
+#define MUSIC_STACK_MIN    (24 * 1024)   // minimp3 needs about 16 KB of stack
 
 typedef struct {
     char query[MUSIC_QUERY_MAX];
+    char url[RADIO_URL_MAX];             // non-empty = radio
 } MusicReq;
 
 static QueueHandle_t sReqQ  = NULL;
 static TaskHandle_t  sTask  = NULL;
 
-static uint8_t* sMoov  = nullptr;   // buffered moov box, PSRAM
-static uint8_t* sFrame = nullptr;   // one AAC frame, PSRAM
+static uint8_t* sMoov  = nullptr;
+static uint8_t* sFrame = nullptr;
+
+static mp3dec_t* sMp3    = nullptr;
+static uint8_t*  sMp3In  = nullptr;
+static int16_t*  sMp3Pcm = nullptr;
+static int16_t*  sOutPcm = nullptr;
 
 static std::atomic<bool> sActive(false);
 static std::atomic<bool> sPlaying(false);
 static std::atomic<bool> sStop(false);
 
-// One pending failure message for the model. Written by musicTask, drained by
-// netTask; sNoticeReady is the handshake, so the buffer is only ever touched by
-// one task at a time.
-static char                     sNotice[160];
-static std::atomic<bool>        sNoticeReady(false);
+static char              sNotice[160];
+static std::atomic<bool> sNoticeReady(false);
 
 static void postNotice(const char* fmt, ...) {
     if (sNoticeReady.load()) {
-        return;                 // an older, equally true failure is still queued
+        return;
     }
     va_list ap;
     va_start(ap, fmt);
@@ -42,8 +59,13 @@ static void postNotice(const char* fmt, ...) {
     sNoticeReady.store(true);
 }
 
+static bool requestWaiting() {
+    return sReqQ != NULL && uxQueueMessagesWaiting(sReqQ) > 0;
+}
+
+// A queued request counts as active, so the caller sees it immediately
 bool musicIsActive() {
-    return sActive.load();
+    return sActive.load() || requestWaiting();
 }
 
 bool musicIsPlaying() {
@@ -51,6 +73,9 @@ bool musicIsPlaying() {
 }
 
 void musicStop() {
+    if (sReqQ != NULL) {
+        xQueueReset(sReqQ);
+    }
     if (sActive.load()) {
         sStop.store(true);
     }
@@ -65,17 +90,16 @@ bool musicTakeNotice(char* dst, size_t cap) {
     return true;
 }
 
+// Don't wipe the strip that a newer request has just put up
+static void hideStripIfIdle() {
+    if (!requestWaiting()) {
+        oledMusicStop();
+    }
+}
+
 // -----------------------------------------------------------------------------
-// CDN stream
+// CDN stream (songs)
 // -----------------------------------------------------------------------------
-/**
- * Read one CRLF-terminated line into a caller-supplied buffer.
- *
- * Fixed buffer rather than a String for the same reason as jiosaavn.cpp: String
- * reallocates on the INTERNAL heap as it grows, and doing that per header line
- * of every request — including every mid-song resume — is exactly the churn
- * that fragments the heap mbedtls needs. See memmon.h.
- */
 static bool readLine(WiFiClient& c, char* out, size_t cap,
                      size_t* outLen, uint32_t deadline) {
     size_t n = 0;
@@ -111,16 +135,6 @@ static bool readLine(WiFiClient& c, char* out, size_t cap,
     }
 }
 
-/**
- * Read exactly `n` bytes, or fail.
- *
- * Everything downstream of the container header is length-addressed rather than
- * delimited — a box header is 8 bytes, a frame is however many bytes stsz says
- * — so a short read is not something to work around, it is a desync. Returning
- * false and abandoning the track is the only honest response.
- *
- * @param dst may be null, in which case the bytes are read and discarded.
- */
 static bool readExact(WiFiClient& c, uint8_t* dst, size_t n, uint32_t stallMs) {
     size_t   got  = 0;
     uint32_t last = millis();
@@ -165,14 +179,6 @@ static bool readExact(WiFiClient& c, uint8_t* dst, size_t n, uint32_t stallMs) {
     return true;
 }
 
-/**
- * Scale a block of PCM in place.
- *
- * Saturating rather than wrapping: MUSIC_VOLUME is below 1.0 so this cannot
- * normally clip, but a wrap would turn a loud passage into a burst of noise
- * straight into the AEC reference, and that is not a failure worth risking to
- * save a compare.
- */
 static void scalePcm(int16_t* pcm, size_t samples, float gain) {
     if (gain == 1.0f) {
         return;
@@ -185,27 +191,22 @@ static void scalePcm(int16_t* pcm, size_t samples, float gain) {
     }
 }
 
-/** Push mono PCM into gPcmOut, respecting the stop flag. Returns bytes sent. */
 static size_t pushPcm(const int16_t* pcm, size_t samples) {
     const uint8_t* src   = (const uint8_t*)pcm;
     const size_t   bytes = samples * sizeof(int16_t);
     size_t         sent  = 0;
 
-    // gPcmOut holds ~43 s, so this blocking is the rate limiter for the whole
-    // download: TCP backpressure keeps the CDN from running minutes ahead of
-    // the speaker.
     while (sent < bytes && !sStop.load()) {
         const size_t w = xStreamBufferSend(gPcmOut, src + sent, bytes - sent,
                                            pdMS_TO_TICKS(200));
         if (w == 0) {
-            continue;                       // buffer full; spkTask is draining
+            continue;
         }
         sent += w;
     }
     return sent;
 }
 
-/** Split "http://host/path" into its two halves. */
 static bool splitUrl(const char* url, char* host, size_t hostCap,
                      const char** path) {
     const char* p = url;
@@ -226,13 +227,6 @@ static bool splitUrl(const char* url, char* host, size_t hostCap,
     return true;
 }
 
-/**
- * Connect to the CDN and leave the socket positioned at the first body byte.
- *
- * `rangeFrom` resumes a transfer that died partway. MEASURED: aac.saavncdn.com
- * is Azure Blob storage and advertises Accept-Ranges: bytes, answering a ranged
- * GET with 206 — which is what makes mid-song recovery possible at all.
- */
 static bool cdnConnect(WiFiClient& c, const char* host, const char* path,
                        uint64_t rangeFrom) {
     c.stop();
@@ -276,13 +270,9 @@ static bool cdnConnect(WiFiClient& c, const char* host, const char* path,
         return false;
     }
 
-    const char* sp   = strchr(line, ' ');
-    const int status = (sp != nullptr) ? atoi(sp + 1) : 0;
-
-    // 200 for a fresh fetch, 206 for a resume. A 200 in reply to a Range request
-    // means the server ignored it and restarted from zero, which would splice
-    // the beginning of the song into the middle — refuse rather than play that.
-    const int want = (rangeFrom > 0) ? 206 : 200;
+    const char* sp     = strchr(line, ' ');
+    const int   status = (sp != nullptr) ? atoi(sp + 1) : 0;
+    const int   want   = (rangeFrom > 0) ? 206 : 200;
     if (status != want) {
         Serial.printf("[MUSIC] CDN returned HTTP %d (wanted %d)\n", status, want);
         c.stop();
@@ -295,12 +285,11 @@ static bool cdnConnect(WiFiClient& c, const char* host, const char* path,
             return false;
         }
         if (lineLen == 0) {
-            return true;                    // blank line: body starts here
+            return true;
         }
     }
 }
 
-/** Stream and play one track. Returns false if nothing was ever played. */
 static bool streamFromCdn(const char* url, const char* title) {
     char        host[128];
     const char* path = nullptr;
@@ -315,9 +304,6 @@ static bool streamFromCdn(const char* url, const char* title) {
         return false;
     }
 
-    // --- Walk the container to the sample tables -----------------------------
-    // filePos tracks the absolute offset from the start of the file, because a
-    // resume has to ask for a byte number and the frame loop only knows frames.
     Mp4AacInfo info;
     bool     opened  = false;
     uint64_t filePos = 0;
@@ -373,18 +359,14 @@ static bool streamFromCdn(const char* url, const char* title) {
 
         if (memcmp(type, "mdat", 4) == 0) {
             if (!opened) {
-                // moov after mdat would mean seeking backwards on a socket that
-                // cannot. MEASURED: JioSaavn never does this, every file is
-                // faststart. Bail loudly rather than silently play nothing.
                 c.stop();
                 Serial.println("[MUSIC] mdat before moov — file is not faststart");
                 postNotice("The song could not be played: the audio file is not streamable.");
                 return false;
             }
-            break;                          // positioned at the first AAC frame
+            break;
         }
 
-        // ftyp, free, udta, anything else: step over it.
         if (!readExact(c, nullptr, boxSize - 8, MUSIC_STALL_TIMEOUT_MS)) {
             c.stop();
             return false;
@@ -392,17 +374,16 @@ static bool streamFromCdn(const char* url, const char* title) {
         filePos += boxSize - 8;
     }
 
-    // --- Decode and play -----------------------------------------------------
     Serial.printf("[MUSIC] playing \"%s\"  (%s)\n", title, url);
-    oledTriggerTool(OLED_TOOL_PLAY);   // one-shot: playback has begun
-    oledMusicStart(title);             // persistent: the now-playing strip
+    oledTriggerTool(OLED_TOOL_PLAY);
+    oledMusicStart(title);
 
     sActive.store(true);
 
     bool          playedSomething = false;
     unsigned long pcmBytes        = 0;
-    uint32_t      badRun          = 0;      // CONSECUTIVE decode failures
-    uint32_t      badTotal        = 0;      // for the summary only
+    uint32_t      badRun          = 0;
+    uint32_t      badTotal        = 0;
     uint32_t      resumes         = 0;
     const char*   why             = "reached the end of the track";
     uint32_t      lastFrame       = 0;
@@ -421,29 +402,21 @@ static bool streamFromCdn(const char* url, const char* title) {
                 why = "it was interrupted";
                 break;
             }
-
-            // A four-minute song is four minutes of WiFi, and a dropped socket
-            // partway through used to end the track. Reconnect with a Range
-            // header at this frame's byte offset and carry on: filePos has not
-            // advanced, so whatever the failed read half-consumed is refetched.
-            // AAC-LC frames decode independently, so the seam is inaudible.
             if (++resumes > MUSIC_MAX_RESUMES) {
                 Serial.printf("[MUSIC] gave up after %u resume attempts at frame %u\n",
                               (unsigned)resumes, (unsigned)i);
                 why = "the connection kept dropping";
                 break;
             }
-
             Serial.printf("[MUSIC] stream broke at frame %u/%u — resuming from byte %lu "
                           "(attempt %u)\n",
                           (unsigned)i, (unsigned)info.frameCount,
                           (unsigned long)filePos, (unsigned)resumes);
-
             if (!cdnConnect(c, host, path, filePos)) {
                 why = "the connection could not be re-established";
                 break;
             }
-            i--;                            // refetch this frame
+            i--;
             continue;
         }
         filePos += fsz;
@@ -451,11 +424,6 @@ static bool streamFromCdn(const char* url, const char* title) {
         const int16_t* pcm = nullptr;
         const int n = mp4aacDecodeFrame(sFrame, fsz, &pcm);
         if (n <= 0) {
-            // CONSECUTIVE, not cumulative. Counting every failure across a whole
-            // track would abandon a 15,000-frame song over 64 scattered glitches
-            // spread across six minutes — which is exactly the "handful of bad
-            // frames" this is supposed to tolerate. Only an unbroken wall of
-            // them means the stream is not what the decoder was set up for.
             badTotal++;
             if (++badRun > MUSIC_MAX_DECODE_ERRORS) {
                 Serial.printf("[MUSIC] %u consecutive decode errors at frame %u "
@@ -476,25 +444,8 @@ static bool streamFromCdn(const char* url, const char* title) {
         }
         lastFrame = i;
 
-        // Yield, every single frame, unconditionally.
-        //
-        // This is not a politeness delay — without it the device reboots. Every
-        // call above returns immediately while the fast path is available:
-        // readExact() when the socket already holds the bytes, the decoder
-        // always, and xStreamBufferSend() while gPcmOut has room. gPcmOut holds
-        // ~43 s, so for the first 43 s of a song NOTHING in this loop blocks,
-        // musicTask (priority 3) spins flat out on core 0, IDLE0 (priority 0)
-        // never gets scheduled, and the task watchdog panics the chip.
-        // MEASURED: it reached 23 s buffered and then aborted with
-        // "task_wdt: IDLE0 (CPU 0) / CPU 0: music".
-        //
-        // One tick costs ~1 ms against a frame that is ~23 ms of audio, so this
-        // still fills the buffer many times faster than the speaker drains it.
-        // Once the buffer is full, pushPcm() blocks and paces us naturally.
-        vTaskDelay(1);
+        vTaskDelay(1);   // feeds the core 0 watchdog
 
-        // Once every ~10 s of audio. Without this a stop partway through is
-        // indistinguishable from a stop at the start in the log.
         if ((i % 512) == 0) {
             Serial.printf("[MUSIC] frame %u/%u  %lu s buffered  heap=%u\n",
                           (unsigned)i, (unsigned)info.frameCount,
@@ -507,7 +458,7 @@ static bool streamFromCdn(const char* url, const char* title) {
     mp4aacClose();
     sPlaying.store(false);
     sActive.store(false);
-    oledMusicStop();               // covers every exit: finished, stopped, failed
+    hideStripIfIdle();
 
     Serial.printf("[MUSIC] stopped at frame %u/%u after %lu s of audio "
                   "(%u decode errors, %u resumes): %s\n",
@@ -523,6 +474,183 @@ static bool streamFromCdn(const char* url, const char* title) {
     return true;
 }
 
+// -----------------------------------------------------------------------------
+// Radio: live MP3 over http or https
+// -----------------------------------------------------------------------------
+static esp_http_client_handle_t radioOpen(const char* url) {
+    esp_http_client_config_t cfg = {};
+    cfg.url               = url;
+    cfg.timeout_ms        = 8000;
+    cfg.buffer_size       = 2048;
+    cfg.buffer_size_tx    = 1024;
+    cfg.user_agent        = "Bunduq-ESP32/1.0";
+    cfg.crt_bundle_attach = esp_crt_bundle_attach;
+
+    esp_http_client_handle_t h = esp_http_client_init(&cfg);
+    if (h == nullptr) {
+        return nullptr;
+    }
+
+    for (int hop = 0; hop < 5 && !sStop.load(); hop++) {
+        if (esp_http_client_open(h, 0) != ESP_OK) break;
+        if (esp_http_client_fetch_headers(h) < 0) break;
+
+        const int status = esp_http_client_get_status_code(h);
+        if (status == 200) {
+            return h;
+        }
+        if (status != 301 && status != 302 && status != 303
+            && status != 307 && status != 308) {
+            Serial.printf("[RADIO] HTTP %d\n", status);
+            break;
+        }
+        esp_http_client_set_redirection(h);
+        esp_http_client_close(h);
+    }
+
+    esp_http_client_close(h);
+    esp_http_client_cleanup(h);
+    return nullptr;
+}
+
+/** Linear resample to SPK_SAMPLE_RATE, keeping phase across frames. */
+static size_t resample(const int16_t* in, int n, int hz, int16_t* out,
+                       size_t cap, float* phase, int16_t* prev) {
+    const float step = (float)hz / (float)SPK_SAMPLE_RATE;
+    float  p = *phase;
+    size_t o = 0;
+
+    while (p < (float)n && o < cap) {
+        const int   i = (int)p;
+        const float a = (i == 0) ? (float)*prev : (float)in[i - 1];
+        const float b = (float)in[i];
+        out[o++] = (int16_t)(a + (b - a) * (p - (float)i));
+        p += step;
+    }
+    *phase = p - (float)n;
+    *prev  = in[n - 1];
+    return o;
+}
+
+/** Let the spoken confirmation finish: speech would otherwise cancel the radio. */
+static void waitForReplyToEnd() {
+    const uint32_t t0 = millis();
+    while (!sStop.load() && millis() - t0 < 12000) {
+        const bool quiet = gConv.load() != CONV_SPEAKING
+                           && xStreamBufferIsEmpty(gPcmOut) == pdTRUE;
+        if (quiet && millis() - t0 > 3000) {
+            break;
+        }
+        delay(100);
+    }
+}
+
+static void streamRadio(const char* url) {
+    waitForReplyToEnd();
+
+    uint32_t retries  = 0;
+    bool     playedAny = false;
+
+    while (!sStop.load() && retries <= RADIO_MAX_RETRIES) {
+        esp_http_client_handle_t h = radioOpen(url);
+        if (h == nullptr) {
+            retries++;
+            delay(500);
+            continue;
+        }
+
+        mp3dec_init(sMp3);
+        size_t  have    = 0;
+        size_t  skipped = 0;
+        float   phase   = 0.0f;
+        int16_t prev    = 0;
+
+        while (!sStop.load()) {
+            if (have < RADIO_IN_BYTES / 2) {
+                const size_t room = RADIO_IN_BYTES - have;
+                const int rd = esp_http_client_read(h, (char*)sMp3In + have,
+                                                    room > 2048 ? 2048 : room);
+                if (rd <= 0) {
+                    break;
+                }
+                have += (size_t)rd;
+                if (have < 4096) {
+                    continue;
+                }
+            }
+
+            mp3dec_frame_info_t info;
+            int n = mp3dec_decode_frame(sMp3, sMp3In, (int)have, sMp3Pcm, &info);
+            const size_t used = (size_t)info.frame_bytes;
+            if (used == 0) {
+                have = 0;   // no frame in a half-full buffer: resync
+                continue;
+            }
+
+            if (n > 0 && info.hz > 0) {
+                if (info.channels == 2) {
+                    for (int i = 0; i < n; i++) {
+                        sMp3Pcm[i] = (int16_t)(((int)sMp3Pcm[2 * i]
+                                               + (int)sMp3Pcm[2 * i + 1]) / 2);
+                    }
+                }
+                const size_t out = resample(sMp3Pcm, n, info.hz, sOutPcm,
+                                            RADIO_OUT_SAMPLES, &phase, &prev);
+                scalePcm(sOutPcm, out, MUSIC_VOLUME);
+                if (pushPcm(sOutPcm, out) > 0) {
+                    playedAny = true;
+                    sPlaying.store(true);
+                    retries = 0;
+                }
+                skipped = 0;
+            } else {
+                skipped += used;
+                if (skipped > 64 * 1024) {
+                    Serial.println("[RADIO] not an MP3 stream");
+                    break;
+                }
+            }
+
+            have -= used;
+            memmove(sMp3In, sMp3In + used, have);
+            vTaskDelay(1);
+        }
+
+        esp_http_client_close(h);
+        esp_http_client_cleanup(h);
+        if (!sStop.load()) {
+            retries++;
+            Serial.printf("[RADIO] stream broke (attempt %u)\n", (unsigned)retries);
+            delay(500);
+        }
+    }
+
+    sPlaying.store(false);
+    sActive.store(false);
+    hideStripIfIdle();
+
+    if (!sStop.load()) {
+        postNotice(playedAny ? "The radio connection was lost."
+                             : "That radio station could not be played.");
+    }
+}
+
+bool bunduqRadioPlayUrl(const char* url) {
+    if (sReqQ == NULL || url == nullptr || *url == '\0'
+        || strlen(url) >= RADIO_URL_MAX) {
+        return false;
+    }
+
+    MusicReq req = {};
+    strlcpy(req.url, url, sizeof(req.url));
+
+    const bool wasPlaying = sPlaying.load();
+    musicStop();
+    if (wasPlaying) {
+        gFlushPlayback.store(true);
+    }
+    return xQueueSend(sReqQ, &req, pdMS_TO_TICKS(50)) == pdTRUE;
+}
 
 // -----------------------------------------------------------------------------
 // musicTask
@@ -531,22 +659,29 @@ static void musicTask(void* arg) {
     (void)arg;
 
     for (;;) {
-        MusicReq req;
-        if (xQueueReceive(sReqQ, &req, portMAX_DELAY) != pdTRUE) {
+        static MusicReq req;   // only this task uses it; keeps the stack free
+        if (xQueuePeek(sReqQ, &req, portMAX_DELAY) != pdTRUE) {
             continue;
         }
 
-        // Clear a stop that arrived while this request was still queued — it
-        // belonged to the previous song, not to this one.
+        // Mark active before dequeuing, so there is no idle-looking gap
         sStop.store(false);
+        sActive.store(true);
+        if (xQueueReceive(sReqQ, &req, 0) != pdTRUE) {
+            sActive.store(false);
+            continue;
+        }
+
+        if (req.url[0] != '\0') {
+            Serial.println("[RADIO] starting");
+            memLog("before radio");
+            streamRadio(req.url);
+            memLog("after radio");
+            continue;
+        }
 
         Serial.printf("[MUSIC] looking up \"%s\"\n", req.query);
-        sActive.store(true);
 
-        // Checked here as well as inside jiosaavnResolve() so the user gets an
-        // accurate reason. Without this the refusal surfaces as "no song was
-        // found", which is not what happened and would send them hunting for a
-        // different title over a memory problem.
         if (!memHaveInternal(MUSIC_LOOKUP_INTERNAL_NEED, "song lookup")) {
             memLog("lookup declined");
             sActive.store(false);
@@ -555,15 +690,13 @@ static void musicTask(void* arg) {
             continue;
         }
 
-        char     url[JIOSAAVN_URL_MAX];
-        char     title[MUSIC_TITLE_MAX];
-        uint32_t secs = 0;
+        static char url[JIOSAAVN_URL_MAX];
+        static char title[MUSIC_TITLE_MAX];
+        uint32_t    secs = 0;
 
         const bool found = jiosaavnResolve(req.query, url, sizeof(url),
                                            title, sizeof(title), &secs);
 
-        // A stop that lands during the lookup still counts: the user changed
-        // their mind while the request was in flight.
         if (sStop.load()) {
             sPlaying.store(false);
             sActive.store(false);
@@ -577,8 +710,7 @@ static void musicTask(void* arg) {
             continue;
         }
 
-        Serial.printf("[MUSIC] resolved to \"%s\" (%u s)\n",
-                      title, (unsigned)secs);
+        Serial.printf("[MUSIC] resolved to \"%s\" (%u s)\n", title, (unsigned)secs);
 
         memLog("before stream");
         streamFromCdn(url, title);
@@ -599,20 +731,16 @@ bool musicBegin() {
         return false;
     }
 
-    sMoov = (uint8_t*)heap_caps_malloc(MUSIC_MOOV_MAX, MALLOC_CAP_SPIRAM);
-    if (sMoov == nullptr) {
-        Serial.println("[MUSIC] moov buffer allocation failed");
-        return false;
-    }
-
-    // PSRAM, despite the decoder reading across it every frame. Internal RAM is
-    // the scarce resource here: MEASURED on hardware, the JioSaavn TLS handshake
-    // takes internal free heap down to a few hundred bytes while the Gemini
-    // session is up, so 8 KB back matters more than the access latency on a
-    // buffer that is read strictly sequentially.
-    sFrame = (uint8_t*)heap_caps_malloc(MUSIC_MAX_FRAME_BYTES, MALLOC_CAP_SPIRAM);
-    if (sFrame == nullptr) {
-        Serial.println("[MUSIC] frame buffer allocation failed");
+    sMoov   = (uint8_t*)heap_caps_malloc(MUSIC_MOOV_MAX, MALLOC_CAP_SPIRAM);
+    sFrame  = (uint8_t*)heap_caps_malloc(MUSIC_MAX_FRAME_BYTES, MALLOC_CAP_SPIRAM);
+    sMp3    = (mp3dec_t*)heap_caps_malloc(sizeof(mp3dec_t), MALLOC_CAP_SPIRAM);
+    sMp3In  = (uint8_t*)heap_caps_malloc(RADIO_IN_BYTES, MALLOC_CAP_SPIRAM);
+    sMp3Pcm = (int16_t*)heap_caps_malloc(MINIMP3_MAX_SAMPLES_PER_FRAME * sizeof(int16_t),
+                                         MALLOC_CAP_SPIRAM);
+    sOutPcm = (int16_t*)heap_caps_malloc(RADIO_OUT_SAMPLES * sizeof(int16_t),
+                                         MALLOC_CAP_SPIRAM);
+    if (!sMoov || !sFrame || !sMp3 || !sMp3In || !sMp3Pcm || !sOutPcm) {
+        Serial.println("[MUSIC] buffer allocation failed");
         return false;
     }
 
@@ -620,9 +748,9 @@ bool musicBegin() {
         return false;
     }
 
-    // Core 0, with netTask and the WiFi stack: this task is networking plus a
-    // decoder, and has no business adding jitter to the audio core.
-    if (xTaskCreatePinnedToCore(musicTask, "music", MUSIC_TASK_STACK,
+    const uint32_t stack = (MUSIC_TASK_STACK > MUSIC_STACK_MIN) ? MUSIC_TASK_STACK
+                                                                : MUSIC_STACK_MIN;
+    if (xTaskCreatePinnedToCore(musicTask, "music", stack,
                                 NULL, 3, &sTask, 0) != pdPASS) {
         Serial.println("[MUSIC] task creation failed");
         sTask = NULL;
@@ -636,14 +764,10 @@ bool musicRequest(const char* songName) {
         return false;
     }
 
-    MusicReq req;
+    MusicReq req = {};
     snprintf(req.query, sizeof(req.query), "%s", songName);
 
-    // Supersede whatever is playing or waiting. Without the stop, a new request
-    // would sit in the queue until the current song ran out — minutes after the
-    // user asked for a different one.
     musicStop();
-    xQueueReset(sReqQ);
     gFlushPlayback.store(true);
 
     return xQueueSend(sReqQ, &req, pdMS_TO_TICKS(50)) == pdTRUE;

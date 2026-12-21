@@ -2,11 +2,11 @@
 #define AUDIO_IN_H
 
 #include <Arduino.h>
-#include "driver/i2s_pdm.h"   // ESP-IDF 5.x PDM API — requires Arduino-ESP32 core 3.x
+#include "driver/i2s_std.h"   // ESP-IDF 5.x standard I2S API (INMP441) — Arduino-ESP32 core 3.x
 
 /**
- * Initialise the onboard PDM microphone on I2S_NUM_0.
- * PDM RX is only available on I2S0 on the ESP32-S3, hence the explicit port.
+ * Initialise the INMP441 microphone on I2S_NUM_0 in standard (Philips) RX mode.
+ * 32-bit slots, left channel (L/R pin on GND), converted to 16-bit mono on read.
  * @return true if the channel is live and delivering DMA data.
  */
 bool audioInBegin();
