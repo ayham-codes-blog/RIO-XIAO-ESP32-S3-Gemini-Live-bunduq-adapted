@@ -148,7 +148,8 @@ bool aecBegin() {
     // Separate from Gemini's server-side VAD and doing a different job: deciding
     // whether what survived cancellation is speech at all, or just echo and room
     // noise that must never be uploaded.
-    sVad = vad_create(AEC_VAD_MODE);
+    sVad = vad_create_with_param(AEC_VAD_MODE, MIC_SAMPLE_RATE, NS_FRAME_MS,
+                             AEC_VAD_MIN_SPEECH_MS, AEC_VAD_MIN_NOISE_MS);
 
     if (sVad == nullptr) {
         Serial.println("[AEC] vad_create_with_param failed");
@@ -367,7 +368,7 @@ size_t aecProcess(const int16_t* mic, int16_t* out, AecStatus* status) {
 
         ns_process(sNs, sNsIn, sNsOut);
 
-        const bool speech = (vad_process(sVad, sNsOut, AEC_SAMPLE_RATE, NS_FRAME_MS) == VAD_SPEECH);
+        const bool speech = (vad_process_with_trigger(sVad, sNsOut) == VAD_SPEECH);
         st.speech = st.speech || speech;
 
         bool pass;
