@@ -173,9 +173,9 @@ bool aecBegin() {
         return false;
     }
 
-    Serial.printf("[AEC] %s, nlp=%s, frame=%u samples, ref delay=%u ms (%u samples)\n",
+    Serial.printf("[AEC] %s, nlp=%d, frame=%u samples, ref delay=%u ms (%u samples)\n",
                   aec_get_mode_string(AEC_MODE),
-                  aec_get_nlp_string(AEC_NLP_LEVEL),
+                  (int)AEC_NLP_LEVEL,
                   (unsigned)sFrame, (unsigned)AEC_REF_DELAY_MS, (unsigned)sDelay);
     Serial.printf("[AEC] noise suppression mode %d, VAD mode %d, "
                   "gate margin %.1fx over predicted echo\n",
