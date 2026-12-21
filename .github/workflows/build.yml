@@ -69,7 +69,8 @@ jobs:
 
           arduino-cli lib install "ArduinoJson"
           arduino-cli lib install "Adafruit GFX Library"
-          arduino-cli lib install "arduino-libhelix"
+          mkdir -p ~/Arduino/libraries
+          git clone --depth 1 https://github.com/pschatzmann/arduino-libhelix.git ~/Arduino/libraries/arduino-libhelix
 
           arduino-cli core list
           arduino-cli lib list
