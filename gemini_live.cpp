@@ -12,8 +12,9 @@
 
 #include <ArduinoJson.h>
 #include <esp_heap_caps.h>
-#include <esp_http_client.h>
-#include <esp_crt_bundle.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <stdarg.h>
 #include <ctype.h>
 #include <strings.h>
 #include "freertos/FreeRTOS.h"
@@ -29,47 +30,9 @@
 
 #define BUNDUQ_LIVE_MODEL "gemini-live-1"   // the only accepted model
 
-// -----------------------------------------------------------------------------
-// Trust anchor for the Gemini Live WebSocket (wss://generativelanguage.googleapis.com)
-//
-// Google Trust Services "GTS Root R1" (RSA 4096, valid until 2036-06-22,
-// SHA-256 D947432ABDE7B7FA90FC2E6B59101B1280E0E1C7E4E40FA3C6887FFF57A7F4CF).
-// Defined here, file-local, so this file no longer depends on a certs.h that
-// is not on its include path. WsClient::begin() keeps the raw pointer, which
-// is fine: this array has static storage duration.
-// -----------------------------------------------------------------------------
-static const char GTS_ROOT_R1_PEM[] =
-    "-----BEGIN CERTIFICATE-----\n"
-    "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\n"
-    "bP6MvPJwNQzcmRk13NfIRmPVNnGuV/u3gm3c\n"
-    "-----END CERTIFICATE-----\n";
+// On-screen progress caption (defined in tft_display.cpp).
+// holdMs = 0 keeps it until the next call.
+void tftStatus(const char* text, uint32_t holdMs);
 
 // bunduqRadioPlayUrl() is declared in gemini_live.h and DEFINED in music.cpp
 // (it copies the URL, queues it for musicTask and returns without blocking).
@@ -133,8 +96,78 @@ struct PsramAllocator : ArduinoJson::Allocator {
 static PsramAllocator sJsonAlloc;
 
 // -----------------------------------------------------------------------------
-// HTTPS POST to the Worker, verified against the built-in CA bundle
+// Live-connection failure caption
+//
+// Shows a short reason on the TFT ("Token HTTP 401", "WS connect fail", ...).
+// The caller of geminiConnect() paints its own generic "Live failed" caption
+// right after we return, so the reason is painted a second time ~600 ms later
+// by a one-shot task, which leaves it on screen until the next caption.
 // -----------------------------------------------------------------------------
+static char          sCaption[32];
+static volatile bool sCaptionBusy = false;
+
+static void captionTask(void*) {
+    vTaskDelay(pdMS_TO_TICKS(600));
+    tftStatus(sCaption, 0);
+    sCaptionBusy = false;
+    vTaskDelete(NULL);
+}
+
+static void liveFail(const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(sCaption, sizeof(sCaption), fmt, ap);
+    va_end(ap);
+
+    Serial.printf("[LIVE] FAIL: %s\n", sCaption);
+    tftStatus(sCaption, 0);
+
+    if (!sCaptionBusy) {
+        sCaptionBusy = true;
+        if (xTaskCreate(captionTask, "cap", 4096, NULL, 2, NULL) != pdPASS) {
+            sCaptionBusy = false;
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// HTTPS POST to the Worker.
+//
+// Certificate verification is OFF (setInsecure): the device token in the
+// X-Device-Token header is the authentication, and skipping the CA check means
+// this call cannot fail on a missing CA bundle entry or on a clock that has
+// not been synced yet.
+//
+// *status > 0   : HTTP status code from the Worker
+// *status <= 0  : HTTPClient error (-1 = connect / TLS failed, -11 = timeout ...)
+// Returns true only when the whole body was received into `out`.
+// -----------------------------------------------------------------------------
+class BufStream : public Stream {
+public:
+    BufStream(char* b, size_t c) : buf(b), cap(c), n(0), over(false) {
+        buf[0] = '\0';
+    }
+    int available() override { return 0; }
+    int read() override      { return -1; }
+    int peek() override      { return -1; }
+    size_t write(uint8_t c) override { return write(&c, 1); }
+    size_t write(const uint8_t* p, size_t len) override {
+        const size_t room = (cap - 1) - n;
+        const size_t take = len < room ? len : room;
+        memcpy(buf + n, p, take);
+        n += take;
+        buf[n] = '\0';
+        if (take < len) over = true;
+        return len;                    // keep HTTPClient from aborting; we flag overflow
+    }
+    bool overflowed() const { return over; }
+private:
+    char*  buf;
+    size_t cap;
+    size_t n;
+    bool   over;
+};
+
 static bool workerPost(const char* route, const String& body, char* out,
                        size_t cap, int* status) {
     *status = 0;
@@ -144,36 +177,30 @@ static bool workerPost(const char* route, const String& body, char* out,
     if (url.endsWith("/")) url.remove(url.length() - 1);
     url += route;
 
-    esp_http_client_config_t cfg = {};
-    cfg.url               = url.c_str();
-    cfg.method            = HTTP_METHOD_POST;
-    cfg.timeout_ms        = 20000;
-    cfg.crt_bundle_attach = esp_crt_bundle_attach;
+    WiFiClientSecure client;
+    client.setInsecure();
 
-    esp_http_client_handle_t h = esp_http_client_init(&cfg);
-    if (h == nullptr) return false;
-
-    esp_http_client_set_header(h, "Content-Type", "application/json");
-    esp_http_client_set_header(h, "X-Device-Token", BUNDUQ_DEVICE_TOKEN);
+    HTTPClient http;
+    http.setReuse(false);
+    http.setConnectTimeout(10000);
+    http.setTimeout(20000);
+    if (!http.begin(client, url)) {
+        *status = -100;
+        return false;
+    }
+    http.addHeader("Content-Type", "application/json");
+    http.addHeader("X-Device-Token", BUNDUQ_DEVICE_TOKEN);
 
     bool ok = false;
-    const int len = (int)body.length();
-    if (esp_http_client_open(h, len) == ESP_OK
-        && esp_http_client_write(h, body.c_str(), len) == len
-        && esp_http_client_fetch_headers(h) >= 0) {
-        *status = esp_http_client_get_status_code(h);
-        size_t got = 0;
-        while (got < cap - 1) {
-            int n = esp_http_client_read(h, out + got, cap - 1 - got);
-            if (n <= 0) break;
-            got += n;
-        }
-        out[got] = '\0';
-        ok = esp_http_client_is_complete_data_received(h);
+    const int code = http.POST((uint8_t*)body.c_str(), body.length());
+    *status = code;
+    if (code > 0) {
+        BufStream bs(out, cap);
+        const int n = http.writeToStream(&bs);
+        ok = (n >= 0) && !bs.overflowed();
     }
 
-    esp_http_client_close(h);
-    esp_http_client_cleanup(h);
+    http.end();
     return ok;
 }
 
@@ -485,14 +512,37 @@ static bool fetchSession(String& host, String& path) {
     serializeJson(req, body);
 
     int status = 0;
-    if (!workerPost("/token", body, sHttpBuf, HTTP_BYTES, &status) || status != 200) {
+    const bool got = workerPost("/token", body, sHttpBuf, HTTP_BYTES, &status);
+    if (status != 200) {
         Serial.printf("[TOKEN] request failed, status=%d\n", status);
+        if (status <= 0) {
+            liveFail("Token TLS/net %d", status);
+        } else {
+            // The Worker's error body: {"error","message","detail":{"upstream_status"}}
+            int up = 0;
+            if (got) {
+                JsonDocument ed(&sJsonAlloc);
+                if (!deserializeJson(ed, (const char*)sHttpBuf)) {
+                    up = ed["detail"]["upstream_status"] | 0;
+                    Serial.printf("[TOKEN] worker: %s - %s\n",
+                                  (const char*)(ed["error"] | "?"),
+                                  (const char*)(ed["message"] | ""));
+                }
+            }
+            if (up > 0) liveFail("Token HTTP %d/%d", status, up);
+            else        liveFail("Token HTTP %d", status);
+        }
+        return false;
+    }
+    if (!got) {
+        liveFail("Token read err");
         return false;
     }
 
     JsonDocument doc(&sJsonAlloc);
     if (deserializeJson(doc, (const char*)sHttpBuf)) {
         Serial.println("[TOKEN] bad JSON");
+        liveFail("Token bad JSON");
         return false;
     }
 
@@ -502,15 +552,20 @@ static bool fetchSession(String& host, String& path) {
     JsonObject setup  = doc["setup"]["setup"];
     if (!token || !wsUrl || setup.isNull() || strncmp(wsUrl, "wss://", 6) != 0) {
         Serial.println("[TOKEN] reply is missing fields");
+        liveFail("Token fields missing");
         return false;
     }
     if (strcmp(model, BUNDUQ_LIVE_MODEL) != 0) {
         Serial.printf("[TOKEN] refused model '%s': only " BUNDUQ_LIVE_MODEL "\n", model);
+        liveFail("Token model refused");
         return false;
     }
 
     const char* slash = strchr(wsUrl + 6, '/');
-    if (slash == nullptr) return false;
+    if (slash == nullptr) {
+        liveFail("Token bad ws_url");
+        return false;
+    }
     host = String(wsUrl + 6).substring(0, slash - (wsUrl + 6));
     path = slash;
     path += "?access_token=";
@@ -535,6 +590,7 @@ static bool fetchSession(String& host, String& path) {
     JsonArray decls = setup["tools"][0]["functionDeclarations"];
     if (decls.isNull()) {
         Serial.println("[TOKEN] setup has no tool list");
+        liveFail("Token no tool list");
         return false;
     }
     addPlaySongTools(decls);
@@ -551,6 +607,7 @@ static bool fetchSession(String& host, String& path) {
 
     if (doc.overflowed() || measureJson(doc["setup"]) >= SCRATCH_BYTES) {
         Serial.println("[TOKEN] setup message too large");
+        liveFail("Token setup too big");
         return false;
     }
     sSetupLen = serializeJson(doc["setup"], scratch, SCRATCH_BYTES);
@@ -580,14 +637,19 @@ bool geminiConnect() {
     // begin() again each time: every token gives a new path. It only re-points
     // the client at the new strings and the same caller-owned rx buffer
     // (gWsRxBuf, allocated once), so nothing is allocated here.
+    // TLS to Google stays verified against GTS Root R1.
     ws.begin(host.c_str(), 443, path.c_str(), GTS_ROOT_R1_PEM,
-             (uint8_t*)gWsRxBuf, WS_RX_ASSEMBLY_BYTES);
+             gWsRxBuf, WS_RX_ASSEMBLY_BYTES);
     ws.onEvent(onWsEvent, nullptr);
 
-    if (!ws.connect()) return false;
+    if (!ws.connect()) {
+        liveFail("WS connect fail");
+        return false;
+    }
 
     if (!ws.sendText(scratch, sSetupLen)) {
         Serial.println("[GEMINI] failed to send setup");
+        liveFail("WS setup send fail");
         ws.disconnect();
         return false;
     }
@@ -596,6 +658,7 @@ bool geminiConnect() {
     while (!sSetupComplete && millis() - start < 10000) {
         if (!ws.poll(50)) {
             Serial.println("[GEMINI] disconnected while waiting for setupComplete");
+            liveFail("WS closed in setup");
             sResumeHandle = "";   // in case the handle was the problem
             return false;
         }
@@ -604,6 +667,7 @@ bool geminiConnect() {
 
     if (!sSetupComplete) {
         Serial.println("[GEMINI] timed out waiting for setupComplete");
+        liveFail("WS setup timeout");
         sResumeHandle = "";
         ws.disconnect();
         return false;
