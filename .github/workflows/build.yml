@@ -1,1 +1,191 @@
+name: Build firmware
 
+# Builds the Bunduq / RIO sketch for ESP32-S3-N16R8 and uploads firmware.bin,
+# the app image to flash at 0x780000. NVS is never touched by this image.
+#
+# Required repository secrets (Settings > Secrets and variables > Actions):
+#   WIFI_SSID, WIFI_PASSWORD, BUNDUQ_WORKER_URL, BUNDUQ_DEVICE_TOKEN
+# Optional repository variable:
+#   ESP32_CORE_VERSION  (e.g. 3.3.0) to pin the Arduino-ESP32 core.
+#
+# NOTE: secrets are compiled into the binary. Keep the repository private and
+# treat the firmware artifact as sensitive.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SKETCH_NAME: rio_assistant
+  FQBN: esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,PartitionScheme=huge_app,CDCOnBoot=cdc
+  ESP32_INDEX_URL: https://espressif.github.io/arduino-esp32/package_esp32_index.json
+  ESP32_CORE_VERSION: ${{ vars.ESP32_CORE_VERSION }}
+  FLASH_OFFSET: "0x780000"
+  # Strict limit: firmware.bin must be smaller than this many bytes.
+  MAX_FIRMWARE_BYTES: "8000000"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up arduino-cli
+        uses: arduino/setup-arduino-cli@v2
+
+      - name: Cache Arduino data
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.arduino15
+            ~/Arduino/libraries
+          key: arduino-${{ runner.os }}-${{ env.ESP32_CORE_VERSION || 'latest' }}-${{ hashFiles('.github/workflows/build.yml') }}
+
+      - name: Install ESP32 core and libraries
+        run: |
+          set -euo pipefail
+          arduino-cli config init --overwrite
+          arduino-cli config add board_manager.additional_urls "$ESP32_INDEX_URL"
+          arduino-cli core update-index
+
+          if [ -n "${ESP32_CORE_VERSION:-}" ]; then
+            arduino-cli core install "esp32:esp32@${ESP32_CORE_VERSION}"
+          else
+            arduino-cli core install esp32:esp32
+          fi
+
+          arduino-cli lib install "ArduinoJson"
+          arduino-cli lib install "Adafruit GFX Library"
+          arduino-cli lib install "arduino-libhelix"
+
+          arduino-cli core list
+          arduino-cli lib list
+
+      - name: Stage sketch and inject secrets.h
+        env:
+          WIFI_SSID: ${{ secrets.WIFI_SSID }}
+          WIFI_PASSWORD: ${{ secrets.WIFI_PASSWORD }}
+          BUNDUQ_WORKER_URL: ${{ secrets.BUNDUQ_WORKER_URL }}
+          BUNDUQ_DEVICE_TOKEN: ${{ secrets.BUNDUQ_DEVICE_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          # arduino-cli needs the folder name to match the .ino name.
+          if [ -f "$SKETCH_NAME/$SKETCH_NAME.ino" ]; then
+            SRC="$SKETCH_NAME"
+          elif [ -f "$SKETCH_NAME.ino" ]; then
+            SRC="."
+          else
+            echo "::error::Cannot find $SKETCH_NAME.ino (looked in ./ and ./$SKETCH_NAME/)"
+            exit 1
+          fi
+
+          STAGE="$RUNNER_TEMP/$SKETCH_NAME"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+          rsync -a \
+            --exclude='.git' --exclude='.github' --exclude='build' \
+            "$SRC"/ "$STAGE"/
+          echo "SKETCH_DIR=$STAGE" >> "$GITHUB_ENV"
+
+          # Write the four values into secrets.h. Any existing secrets.h is
+          # kept, minus its own definitions of these four names.
+          python3 - "$STAGE/secrets.h" <<'PY'
+          import os, re, sys
+
+          path = sys.argv[1]
+          names = ["WIFI_SSID", "WIFI_PASSWORD", "BUNDUQ_WORKER_URL", "BUNDUQ_DEVICE_TOKEN"]
+
+          values = {}
+          for n in names:
+              v = os.environ.get(n, "")
+              if not v:
+                  sys.exit(f"::error::Secret {n} is empty or not set")
+              if "\n" in v or "\r" in v:
+                  sys.exit(f"::error::Secret {n} contains a line break")
+              values[n] = v
+
+          def c_escape(s):
+              return s.replace("\\", "\\\\").replace('"', '\\"')
+
+          keep = []
+          if os.path.exists(path):
+              pat = re.compile(r"^\s*#\s*define\s+(%s)\b" % "|".join(names))
+              with open(path, encoding="utf-8") as f:
+                  keep = [ln for ln in f.read().splitlines() if not pat.match(ln)]
+
+          out = []
+          if not any("#pragma once" in ln or "#ifndef" in ln for ln in keep):
+              out.append("#pragma once")
+          out += keep
+          out.append("// Injected by CI")
+          for n in names:
+              out.append('#define %s "%s"' % (n, c_escape(values[n])))
+
+          with open(path, "w", encoding="utf-8") as f:
+              f.write("\n".join(out) + "\n")
+          print("secrets.h written with:", ", ".join(names))
+          PY
+
+      - name: Compile
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          # huge_app caps the app at 3 MB and arduino-cli would reject a larger
+          # image. The firmware runs from a 0x780000 slot instead, so the size
+          # limit is enforced by the explicit check in the next step.
+          arduino-cli compile \
+            --fqbn "$FQBN" \
+            --build-property "upload.maximum_size=16777216" \
+            --output-dir build \
+            "$SKETCH_DIR"
+          ls -l build
+
+      - name: Check size and prepare firmware.bin
+        run: |
+          set -euo pipefail
+          APP="build/$SKETCH_NAME.ino.bin"
+          if [ ! -f "$APP" ]; then
+            echo "::error::Expected $APP was not produced"
+            ls -l build
+            exit 1
+          fi
+
+          cp "$APP" firmware.bin
+          SIZE=$(stat -c%s firmware.bin)
+          echo "firmware.bin: $SIZE bytes (limit: < $MAX_FIRMWARE_BYTES)"
+
+          if [ "$SIZE" -ge "$MAX_FIRMWARE_BYTES" ]; then
+            echo "::error::firmware.bin is $SIZE bytes, not below $MAX_FIRMWARE_BYTES"
+            exit 1
+          fi
+
+          {
+            echo "### firmware.bin"
+            echo "- Size: **$SIZE** bytes (limit < $MAX_FIRMWARE_BYTES)"
+            echo "- Flash to **$FLASH_OFFSET**"
+            echo "- SHA-256: \`$(sha256sum firmware.bin | cut -d' ' -f1)\`"
+            echo
+            echo "\`esptool.py --chip esp32s3 write_flash $FLASH_OFFSET firmware.bin\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload firmware.bin
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: firmware.bin
+          if-no-files-found: error
+          retention-days: 30
