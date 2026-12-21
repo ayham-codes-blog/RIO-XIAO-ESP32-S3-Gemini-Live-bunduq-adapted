@@ -1057,4 +1057,8 @@
 #define TIME_PROMPT_SUFFIX  ". Trust this over any earlier time mentioned in this conversation."
 #define TIME_PROMPT_FORMAT  "%A %d %B %Y, %H:%M IST"
 
+// ... end of RIO's config.h ...
+
+#include "bunduq_config.h"
+
 #endif  // CONFIG_H
