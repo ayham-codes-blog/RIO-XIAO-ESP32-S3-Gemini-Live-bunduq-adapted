@@ -1,7 +1,7 @@
 #include "ws_client.h"
 #include "b64.h"
 #include "config.h"
-#include <mbedtls/sha1.h>
+#include <SHA1Builder.h>
 #include <esp_random.h>
 
 // RFC 6455 opcodes
@@ -150,9 +150,13 @@ bool WsClient::connect() {
     // base64(sha1(key + GUID)). Cheap, and turns a whole class of silent
     // misconfiguration into one clear log line.
     {
-        String concat = String(keyB64) + WS_GUID;
-        uint8_t digest[20];
-        mbedtls_sha1((const unsigned char*)concat.c_str(), concat.length(), digest);
+      String concat = String(keyB64) + WS_GUID;
+      uint8_t digest[20];
+      SHA1Builder sha;
+      sha.begin();
+      sha.add((const uint8_t*)concat.c_str(), concat.length());
+      sha.calculate();
+      sha.getBytes(digest);
 
         char expect[32];
         size_t expectLen = 0;
