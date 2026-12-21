@@ -217,7 +217,7 @@ bool jiosaavnResolve(const char* query,
     }
 
     WiFiClientSecure tls;
-    tls.setCACert(DIGICERT_G3_ROOT_PEM);   // www.jiosaavn.com chains to this
+    tls.setInsecure();
     tls.setTimeout(JIOSAAVN_TIMEOUT_MS / 1000);
 
     const uint32_t deadline = millis() + JIOSAAVN_TIMEOUT_MS;
