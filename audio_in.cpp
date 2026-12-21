@@ -2,15 +2,24 @@
 #include "config.h"
 #include <math.h>
 
-// INMP441 on I2S_NUM_0, standard (Philips) RX, 32-bit slots, mono.
+// INMP441 on I2S_NUM_0, standard (Philips) RX, 32-bit slots, STEREO capture.
+// Both the Left and Right slots are read and summed, so speech is picked up
+// no matter how the mic's L/R pin is wired (the unused slot reads ~0).
 // Public API is identical to the PDM version, so micTask, aec.cpp and the
-// bring-up modes need no changes.
+// bring-up modes need no changes: audioInRead() still returns MONO samples.
 
 static i2s_chan_handle_t rx_chan = NULL;
 
-// 32-bit staging area for the DMA read. File-static: audioInRead() is only
-// called from one task at a time (micTask, or the bring-up loop).
-#define RX_STAGE_SAMPLES 256
+// Per-slot right shift applied to each 32-bit word before summing L + R.
+#ifndef MIC_STEREO_SHIFT
+#define MIC_STEREO_SHIFT 14
+#endif
+
+// 32-bit staging area for the DMA read, interleaved L,R,L,R,...
+// File-static: audioInRead() is only called from one task at a time
+// (micTask, or the bring-up loop).
+#define RX_STAGE_SAMPLES 256                      // int32 words
+#define RX_STAGE_FRAMES  (RX_STAGE_SAMPLES / 2)   // stereo frames
 static int32_t rxStage[RX_STAGE_SAMPLES];
 
 #if MIC_DC_BLOCK
@@ -18,9 +27,9 @@ static int32_t dcPrevIn  = 0;
 static int32_t dcPrevOut = 0;
 #endif
 
-// raw 32-bit I2S word -> clipped int16, with optional DC removal.
-static inline int16_t convertSample(int32_t raw) {
-    int32_t v = raw >> MIC_I2S_SHIFT;
+// one stereo frame -> clipped int16 mono sample, with optional DC removal.
+static inline int16_t convertFrame(int32_t L, int32_t R) {
+    int32_t v = (int32_t)(L >> MIC_STEREO_SHIFT) + (int32_t)(R >> MIC_STEREO_SHIFT);
 #if MIC_DC_BLOCK
     // y[n] = x[n] - x[n-1] + (1 - 1/128) * y[n-1]
     int32_t y = v - dcPrevIn + dcPrevOut - (dcPrevOut >> 7);
@@ -41,9 +50,10 @@ bool audioInBegin() {
     // I2S_NUM_0 for the mic, I2S_NUM_1 for the speaker (same split as RIO).
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
     chan_cfg.auto_clear   = true;
-    // 6 * 256 = 1536 frames = 96 ms @ 16 kHz. Same duration as the PDM build
-    // (one 32-bit mono frame is 4 bytes), so AEC_REF_DELAY_MS stays in the
-    // same range — but still re-measure with BRINGUP_AEC on this hardware.
+    // 6 * 256 = 1536 frames = 96 ms @ 16 kHz. A stereo frame is 8 bytes, so the
+    // DMA buffer is twice the bytes of the mono build but the same duration,
+    // and AEC_REF_DELAY_MS stays in the same range — but still re-measure with
+    // BRINGUP_AEC on this hardware.
     chan_cfg.dma_desc_num  = 6;
     chan_cfg.dma_frame_num = 256;
 
@@ -58,7 +68,7 @@ bool audioInBegin() {
     i2s_std_config_t std_cfg = {
         .clk_cfg  = I2S_STD_CLK_DEFAULT_CONFIG(MIC_SAMPLE_RATE),
         .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT,
-                                                        I2S_SLOT_MODE_MONO),
+                                                        I2S_SLOT_MODE_STEREO),
         .gpio_cfg = {
             .mclk = I2S_GPIO_UNUSED,              // INMP441 needs no MCLK
             .bclk = (gpio_num_t)I2S_MIC_CLK_PIN,  // SCK
@@ -72,9 +82,8 @@ bool audioInBegin() {
             },
         },
     };
-    // L/R pin on GND -> the mic transmits in the LEFT slot.
-    std_cfg.slot_cfg.slot_mask = BUNDUQ_MIC_SLOT_RIGHT ? I2S_STD_SLOT_RIGHT
-                                                       : I2S_STD_SLOT_LEFT;
+    // Stereo: read BOTH slots, whichever one the mic transmits in.
+    std_cfg.slot_cfg.slot_mask = I2S_STD_SLOT_BOTH;
 
     err = i2s_channel_init_std_mode(rx_chan, &std_cfg);
     if (err != ESP_OK) {
@@ -108,10 +117,10 @@ bool audioInBegin() {
         return false;
     }
 
-    Serial.printf("[MIC] I2S0 INMP441 STD RX live @ %d Hz, %s slot, shift %d "
+    Serial.printf("[MIC] I2S0 INMP441 STD RX live @ %d Hz, stereo L+R sum, shift %d "
                   "(SCK=%d WS=%d SD=%d, %u bytes in test read)\n",
-                  MIC_SAMPLE_RATE, BUNDUQ_MIC_SLOT_RIGHT ? "right" : "left",
-                  MIC_I2S_SHIFT, I2S_MIC_CLK_PIN, I2S_MIC_WS_PIN, I2S_MIC_DATA_PIN,
+                  MIC_SAMPLE_RATE, MIC_STEREO_SHIFT,
+                  I2S_MIC_CLK_PIN, I2S_MIC_WS_PIN, I2S_MIC_DATA_PIN,
                   (unsigned)testBytes);
     return true;
 }
@@ -125,9 +134,10 @@ size_t audioInRead(int16_t* dst, size_t maxSamples, uint32_t timeoutMs) {
     const uint32_t start = millis();
 
     while (total < maxSamples) {
+        // Work in stereo frames (one frame = one L word + one R word).
         size_t want = maxSamples - total;
-        if (want > RX_STAGE_SAMPLES) {
-            want = RX_STAGE_SAMPLES;
+        if (want > RX_STAGE_FRAMES) {
+            want = RX_STAGE_FRAMES;
         }
 
         uint32_t elapsed = millis() - start;
@@ -137,16 +147,16 @@ size_t audioInRead(int16_t* dst, size_t maxSamples, uint32_t timeoutMs) {
         }
 
         size_t bytesRead = 0;
-        esp_err_t err = i2s_channel_read(rx_chan, rxStage, want * sizeof(int32_t),
+        esp_err_t err = i2s_channel_read(rx_chan, rxStage, want * 2 * sizeof(int32_t),
                                          &bytesRead, pdMS_TO_TICKS(remain));
         if (err != ESP_OK && err != ESP_ERR_TIMEOUT) {
             Serial.printf("[MIC] read failed: 0x%X\n", err);
             return total;
         }
 
-        size_t got = bytesRead / sizeof(int32_t);
+        size_t got = bytesRead / (2 * sizeof(int32_t));   // frames
         for (size_t i = 0; i < got; i++) {
-            dst[total + i] = convertSample(rxStage[i]);
+            dst[total + i] = convertFrame(rxStage[2 * i], rxStage[2 * i + 1]);
         }
         total += got;
 

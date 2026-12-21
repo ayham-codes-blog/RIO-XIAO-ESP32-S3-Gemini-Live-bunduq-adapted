@@ -894,11 +894,13 @@ void loop() {
             , audioOutAmpIsOn() ? "on" : "off"
             );
 
-        oledLog("%s %s %ddBm h=%uK",
-                convStateName(st),
-                wifiIsConnected() ? "wifi" : "NOWIFI",
-                wifiRssi(),
-                (unsigned)(ESP.getFreeHeap() / 1024));
+        // Heartbeat goes to Serial only: oledLog() would switch the TFT away
+        // from the eyes to the text-log screen.
+        Serial.printf("[HB] %s %s %ddBm h=%uK\n",
+                      convStateName(st),
+                      wifiIsConnected() ? "wifi" : "NOWIFI",
+                      wifiRssi(),
+                      (unsigned)(ESP.getFreeHeap() / 1024));
     }
 
     delay(200);
