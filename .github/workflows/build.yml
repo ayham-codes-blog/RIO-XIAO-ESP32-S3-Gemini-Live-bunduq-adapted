@@ -29,7 +29,7 @@ env:
   SKETCH_NAME: rio_assistant
   FQBN: esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,PartitionScheme=huge_app,CDCOnBoot=cdc
   ESP32_INDEX_URL: https://espressif.github.io/arduino-esp32/package_esp32_index.json
-  ESP32_CORE_VERSION: ${{ vars.ESP32_CORE_VERSION || '3.3.7' }}
+  ESP32_CORE_VERSION: ${{ vars.ESP32_CORE_VERSION || '3.3.4' }}
   FLASH_OFFSET: "0x780000"
   # Strict limit: firmware.bin must be smaller than this many bytes.
   MAX_FIRMWARE_BYTES: "8000000"
