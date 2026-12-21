@@ -28,7 +28,7 @@ concurrency:
 env:
   SKETCH_NAME: rio_assistant
   FQBN: esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,PartitionScheme=huge_app,CDCOnBoot=cdc
-  ESP32_INDEX_URL: https://github.io
+  ESP32_INDEX_URL: https://espressif.github.io/arduino-esp32/package_esp32_index.json
   ESP32_CORE_VERSION: ${{ vars.ESP32_CORE_VERSION || '3.2.0' }}
   FLASH_OFFSET: "0x780000"
   # Strict limit: firmware.bin must be smaller than this many bytes.
@@ -67,8 +67,8 @@ jobs:
           arduino-cli lib install "Adafruit GFX Library"
           mkdir -p ~/Arduino/libraries
           rm -rf ~/Arduino/libraries/arduino-libhelix ~/Arduino/libraries/minimp3
-          git clone --depth 1 https://github.com ~/Arduino/libraries/arduino-libhelix
-          git clone --depth 1 https://github.com ~/Arduino/libraries/minimp3
+          git clone --depth 1 https://github.com/pschatzmann/arduino-libhelix.git ~/Arduino/libraries/arduino-libhelix
+          git clone --depth 1 https://github.com/lieff/minimp3.git ~/Arduino/libraries/minimp3
 
           arduino-cli core list
           arduino-cli lib list
