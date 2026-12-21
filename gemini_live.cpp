@@ -103,7 +103,7 @@ static PsramAllocator sJsonAlloc;
 // right after we return, so the reason is painted a second time ~600 ms later
 // by a one-shot task, which leaves it on screen until the next caption.
 // -----------------------------------------------------------------------------
-static char          sCaption[32];
+static char          sCaption[48];
 static volatile bool sCaptionBusy = false;
 
 static void captionTask(void*) {
@@ -190,6 +190,7 @@ static bool workerPost(const char* route, const String& body, char* out,
     }
     http.addHeader("Content-Type", "application/json");
     http.addHeader("X-Device-Token", BUNDUQ_DEVICE_TOKEN);
+    http.useHTTP10(true);          // plain, unchunked body (must precede POST)
 
     bool ok = false;
     const int code = http.POST((uint8_t*)body.c_str(), body.length());
@@ -539,10 +540,42 @@ static bool fetchSession(String& host, String& path) {
         return false;
     }
 
+    // Trim to the outermost { ... } (drops whitespace, a BOM, or stray chunk
+    // framing). The setup nests deeper than ArduinoJson v7's default limit of
+    // 10 (tools > functionDeclarations > parameters > properties > emotion >
+    // enum), which fails with TooDeep, so the limit is raised to 32.
+    char* json = nullptr;
+    {
+        char* s = strchr(sHttpBuf, '{');
+        char* e = strrchr(sHttpBuf, '}');
+        if (s && e && e >= s) {
+            e[1] = '\0';
+            json = s;
+        }
+    }
+
     JsonDocument doc(&sJsonAlloc);
-    if (deserializeJson(doc, (const char*)sHttpBuf)) {
-        Serial.println("[TOKEN] bad JSON");
-        liveFail("Token bad JSON");
+    DeserializationError jerr = DeserializationError::EmptyInput;
+    if (json) {
+        jerr = deserializeJson(doc, (const char*)json,
+                               DeserializationOption::NestingLimit(32));
+    }
+    if (jerr) {
+        const char* src = json ? json : sHttpBuf;
+        char head[20];
+        size_t n = 0;
+        for (; n < 18 && src[n]; n++) {
+            head[n] = (src[n] >= 32 && src[n] < 127) ? src[n] : '.';
+        }
+        head[n] = '\0';
+        Serial.printf("[TOKEN] JSON error %s, body starts: %.60s\n", jerr.c_str(), src);
+        if (jerr == DeserializationError::InvalidInput
+            || jerr == DeserializationError::IncompleteInput
+            || jerr == DeserializationError::EmptyInput) {
+            liveFail("Token JSON: %s", head);      // first ~18 chars of the body
+        } else {
+            liveFail("Token JSON: %s", jerr.c_str());   // e.g. TooDeep, NoMemory
+        }
         return false;
     }
 
@@ -638,7 +671,7 @@ bool geminiConnect() {
     // the client at the new strings and the same caller-owned rx buffer
     // (gWsRxBuf, allocated once), so nothing is allocated here.
     // TLS to Google stays verified against GTS Root R1.
-    ws.begin(host.c_str(), 443, path.c_str(), nullptr,
+     ws.begin(host.c_str(), 443, path.c_str(), nullptr,
              gWsRxBuf, WS_RX_ASSEMBLY_BYTES);
     ws.onEvent(onWsEvent, nullptr);
 
