@@ -175,7 +175,7 @@ static bool workerPost(const char* route, const String& body, char* out,
     out[0]  = '\0';
 
     String url = BUNDUQ_WORKER_URL;
-    if (url.endsWith("/")) url.remove(url.length() - 1);
+    while (url.endsWith("/")) url.remove(url.length() - 1);
     url += route;
 
     WiFiClientSecure client;
@@ -219,8 +219,18 @@ static void toolTask(void* arg) {
         String body;
         serializeJson(req, body);
 
-        if (!workerPost("/tool", body, job->reply, TOOL_BYTES, &job->status)) {
-            job->status = 0;
+        bool got = workerPost("/tool", body, job->reply, TOOL_BYTES, &job->status);
+        if (!got && job->status == -1) {          // connect/TLS failed: nothing was sent
+            vTaskDelay(pdMS_TO_TICKS(600));
+            got = workerPost("/tool", body, job->reply, TOOL_BYTES, &job->status);
+        }
+        if (!got && job->status == 200) job->status = -101;   // body cut off or too big
+        if (job->status != 200) {
+            char cap[28];
+            snprintf(cap, sizeof(cap), "Tool err %d h=%uK", job->status,
+                     (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
+            Serial.printf("[TOOL] %s\n", cap);
+            tftStatus(cap, 2500);
         }
         xQueueSend(sDone, &job, portMAX_DELAY);
     }

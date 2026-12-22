@@ -127,13 +127,26 @@ static void hardRestart() {
     }
     delay(100);
 
-    // Point the bootloader back at the boot menu (factory, else ota_0). NVS is untouched.
+    // Boot menu = ota_0; if that is us, the next other app slot. Never factory (RetroGo).
     const esp_partition_t* running = esp_ota_get_running_partition();
     const esp_partition_t* menu    = esp_partition_find_first(
-        ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_FACTORY, NULL);
-    if (menu == NULL || (running != NULL && menu->address == running->address)) {
-        menu = esp_partition_find_first(
-            ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, NULL);
+        ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, NULL);
+    if (menu != NULL && running != NULL && menu->address == running->address) {
+        menu = NULL;
+    }
+    if (menu == NULL) {
+        esp_partition_iterator_t it = esp_partition_find(
+            ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, NULL);
+        while (it != NULL) {
+            const esp_partition_t* p = esp_partition_get(it);
+            if (p->subtype != ESP_PARTITION_SUBTYPE_APP_FACTORY
+                && (running == NULL || p->address != running->address)) {
+                menu = p;
+                break;
+            }
+            it = esp_partition_next(it);
+        }
+        if (it != NULL) esp_partition_iterator_release(it);
     }
     esp_err_t err = ESP_ERR_NOT_FOUND;
     if (menu != NULL && (running == NULL || menu->address != running->address)) {

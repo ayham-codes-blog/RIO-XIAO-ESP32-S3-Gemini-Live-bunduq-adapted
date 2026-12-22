@@ -44,7 +44,7 @@ static const int SW = BUNDUQ_TFT_W;
 static const int SH = BUNDUQ_TFT_H;
 
 // Fixed here (they do not follow bunduq_config.h)
-static const uint32_t kSpiHz        = 12000000;   // 12 MHz
+static const uint32_t kSpiHz        = 20000000;   // 20 MHz
 static const uint8_t  kBacklightPct = 65;         // GEMINI_BACKLIGHT_PERCENT
 
 // ---- colours: RGB565, byte-swapped so the framebuffer can be sent as-is --------
@@ -362,6 +362,8 @@ struct Pose {
     float scr = 1;                // right-eye scale
     float r = 0, g = 0, b = 0;
     bool  heart = false;          // "love": heart-shaped eyes
+    float arch = 0;               // "happy": domed top, deeply arched lower lid
+    float tilt = 0;               // "curious": vertical offset between the eyes (px)
 };
 
 enum Emo { EMO_NONE = 0, EMO_HAPPY, EMO_SURPRISED, EMO_SAD, EMO_ANGRY, EMO_LOVE,
@@ -423,12 +425,14 @@ static Pose targetPose(OledEyeMode mode, bool radio, Emo emo, float lvl, float t
     }
 
     if (emo == EMO_HAPPY) {
-        if (p.lb < 0.36f) p.lb = 0.36f;
-        p.h *= 0.95f;
+        p.lb   = 0.56f;                            // smiling crescents
+        p.arch = 1.0f;
+        p.w   *= 1.08f;
         setRgb(p, 90, 215, 255);                   // brighter, sunnier
     } else if (emo == EMO_SURPRISED) {
-        p.w *= 1.12f;
-        p.h *= 1.28f;
+        p.w *= 1.16f;
+        p.h *= 1.40f;                              // tall and wide open
+        p.lb = 0.0f;
         setRgb(p, 175, 228, 255);                  // almost white-blue
     } else if (emo == EMO_SAD) {
         p.lto = 0.40f;                             // outer corners droop
@@ -455,8 +459,11 @@ static Pose targetPose(OledEyeMode mode, bool radio, Emo emo, float lvl, float t
         p.dy += 7.0f;
         setRgb(p, 55, 135, 205);
     } else if (emo == EMO_CURIOUS) {
-        p.h  *= 1.12f;
-        p.scr = 0.72f;                             // one eye smaller
+        p.w   *= 1.10f;
+        p.h   *= 1.18f;
+        p.scr  = 0.62f;                            // right eye clearly smaller
+        p.tilt = 12.0f;                            // left eye up, right eye down
+        p.lb   = 0.0f;
         p.dx -= 10.0f;
         p.dy -= 6.0f;
         setRgb(p, 105, 205, 255);
@@ -471,6 +478,8 @@ static void easePose(Pose& c, const Pose& t, float k) {
     c.lb += (t.lb - c.lb) * k;  c.scr += (t.scr - c.scr) * k;
     c.r += (t.r - c.r) * k;  c.g += (t.g - c.g) * k;  c.b += (t.b - c.b) * k;
     c.heart = t.heart;
+    c.arch += (t.arch - c.arch) * k;
+    c.tilt += (t.tilt - c.tilt) * k;
 }
 
 // =============================================================================
@@ -501,7 +510,7 @@ static void drawEyes(const Pose& P, float bs, float ls, float ly, bool dots, flo
         if (h < 3.0f) h = 3.0f;
         const float half = (EYE_W + EYE_GAP) * 0.5f * ls;
         const float cx   = SW * 0.5f + (i == 0 ? -half : half) + P.dx * ls;
-        const float cy   = SH * 0.5f + ly + P.dy * ls;
+        const float cy   = SH * 0.5f + ly + (P.dy + (i == 0 ? -P.tilt : P.tilt)) * ls;
         cyLast = cy;
         hLast  = h;
 
@@ -520,7 +529,7 @@ static void drawEyes(const Pose& P, float bs, float ls, float ly, bool dots, flo
                         (int)lroundf(hr * 1.76f), sideY - (int)lroundf(topY) + 1, col);
             continue;
         }
-        int rad = (int)lroundf(EYE_R * ls);
+        int rad = (int)lroundf(EYE_R * ls + P.arch * (w * 0.5f - EYE_R * ls));
         if (rad > iw / 2) rad = iw / 2;
         if (rad > ih / 2) rad = ih / 2;
 
@@ -530,7 +539,7 @@ static void drawEyes(const Pose& P, float bs, float ls, float ly, bool dots, flo
         // drawn column by column so it never leaves the eye's own width
         const int lbPx = (int)lroundf(P.lb * (float)ih);
         if (lbPx >= 1) {
-            const float R  = w * 0.75f;                       // circle diameter = 1.5 * width
+            const float R  = w * (0.75f - 0.19f * P.arch);    // smaller circle = rounder arch
             const float ccy = (float)(y + ih - lbPx) + R;     // circle centre y
             for (int xx = x; xx < x + iw; xx++) {
                 const float dxp = (float)xx + 0.5f - cx;
@@ -754,7 +763,7 @@ static void tftTask(void*) {
         const bool radio    = S.musicOn && S.mode == OLED_MODE_IDLE;
 
         Emo emo = EMO_NONE;
-        if (S.emotionUntil != 0 && S.emotion != EMO_NONE) {
+        if (S.emotionUntil != 0) {                 // includes neutral: no tool face over it
             emo = (Emo)S.emotion;
         } else if (toolOn) {
             emo = (S.tool == OLED_TOOL_IMAGE || S.tool == OLED_TOOL_CAPTURE) ? EMO_SURPRISED : EMO_HAPPY;
@@ -980,7 +989,8 @@ void tftSetEmotion(const char* name) {
     }
     if (xSemaphoreTake(sLock, pdMS_TO_TICKS(10)) == pdTRUE) {
         sState.emotion      = (uint8_t)e;
-        sState.emotionUntil = (e == EMO_NONE) ? 0 : millis() + T_EMOTION;
+        sState.emotionUntil = millis() + T_EMOTION;
+        sState.toolArmed    = false;
         xSemaphoreGive(sLock);
     }
 }
