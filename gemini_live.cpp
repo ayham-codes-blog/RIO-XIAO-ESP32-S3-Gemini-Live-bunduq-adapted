@@ -618,18 +618,18 @@ static bool fetchSession(String& host, String& path) {
     // Keep RIO's echo-tuned VAD, context compression and resumption
     // to<JsonObject>() clears the object, so read the Worker's value first
     const int silenceMs =
-        setup["realtimeInputConfig"]["automaticActivityDetection"]["silenceDurationMs"] | 500;
+        setup["realtimeInputConfig"]["automaticActivityDetection"]["silenceDurationMs"] | 380;
     JsonObject vad = setup["realtimeInputConfig"]["automaticActivityDetection"].to<JsonObject>();
-    vad["startOfSpeechSensitivity"] = VAD_START_SENSITIVITY;
-    vad["endOfSpeechSensitivity"]   = VAD_END_SENSITIVITY;
-    vad["prefixPaddingMs"]          = VAD_PREFIX_PADDING_MS;
-    vad["silenceDurationMs"]        = silenceMs;
+ vad["startOfSpeechSensitivity"] = VAD_START_SENSITIVITY;
+ vad["endOfSpeechSensitivity"]   = VAD_END_SENSITIVITY;
+ vad["prefixPaddingMs"]          = VAD_PREFIX_PADDING_MS;
+ vad["silenceDurationMs"]        = VAD_SILENCE_DURATION_MS;
 
     setup["contextWindowCompression"]["triggerTokens"] = 104857;
     setup["contextWindowCompression"]["slidingWindow"]["targetTokens"] = 52428;
 
     JsonObject resume = setup["sessionResumption"].to<JsonObject>();
-    // if (sResumeHandle.length()) resume["handle"] = sResumeHandle;
+    if (sResumeHandle.length()) resume["handle"] = sResumeHandle;
 
     setup["inputAudioTranscription"].to<JsonObject>();    // captions
     setup["outputAudioTranscription"].to<JsonObject>();
