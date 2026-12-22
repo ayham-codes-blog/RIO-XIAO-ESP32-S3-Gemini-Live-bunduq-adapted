@@ -397,6 +397,7 @@ static void parseControl(const uint8_t* buf, size_t len) {
     filter["goAway"]                  = true;
     filter["sessionResumptionUpdate"] = true;
     filter["toolCall"]                = true;
+      filter["bunduqToolRes"]           = true;
     JsonObject sc = filter["serverContent"].to<JsonObject>();
     sc["turnComplete"]        = true;
     sc["interrupted"]         = true;
@@ -411,6 +412,29 @@ static void parseControl(const uint8_t* buf, size_t len) {
         return;
     }
 
+  JsonObject btr = doc["bunduqToolRes"];
+if (!btr.isNull()) {
+    ToolJob* job = (ToolJob*)heap_caps_malloc(sizeof(ToolJob), MALLOC_CAP_SPIRAM);
+    char* reply  = (char*)heap_caps_malloc(TOOL_BYTES, MALLOC_CAP_SPIRAM);
+    if (job && reply) {
+        memset(job, 0, sizeof(ToolJob));
+        strlcpy(job->call.id,   btr["id"]   | "", sizeof(job->call.id));
+        strlcpy(job->call.name, btr["name"] | "", sizeof(job->call.name));
+        job->gen    = sGen;
+        job->reply  = reply;
+        job->status = 200;
+        serializeJson(btr["result"], reply, TOOL_BYTES);
+        if (xQueueSend(sDone, &job, 0) != pdTRUE) {
+            heap_caps_free(reply);
+            heap_caps_free(job);
+        }
+    } else {
+        heap_caps_free(reply);
+        heap_caps_free(job);
+    }
+    return;
+}
+  
     if (!doc["setupComplete"].isNull()) {
         sSetupComplete = true;
         Serial.println("[GEMINI] setupComplete");
@@ -837,22 +861,18 @@ static void handleLocalOrQueue(const ToolCall& c) {
         return;
     }
 
-    ToolJob* job = (ToolJob*)heap_caps_malloc(sizeof(ToolJob), MALLOC_CAP_SPIRAM);
-    char* reply  = (char*)heap_caps_malloc(TOOL_BYTES, MALLOC_CAP_SPIRAM);
-    if (job && reply) {
-        job->call   = c;
-        job->gen    = sGen;
-        job->reply  = reply;
-        job->status = 0;
-        if (xQueueSend(sJobs, &job, 0) == pdTRUE) {
-            oledSetMode(OLED_MODE_PROCESSING);
-            return;
-        }
+    JsonDocument wrap(&sJsonAlloc);
+    JsonObject req = wrap["bunduqToolReq"].to<JsonObject>();
+    req["id"]   = c.id;
+    req["name"] = c.name;
+    req["args"] = serialized(c.args);
+    if (sendDoc(wrap)) {
+        oledSetMode(OLED_MODE_PROCESSING);
+    } else {
+        sendToolResponse(c.id, c.name, false, "ws_send_failed");
     }
-    heap_caps_free(reply);
-    heap_caps_free(job);
-    sendToolResponse(c.id, c.name, false, "busy");
 }
+
 
 // Hand the first usable radio_candidates entry to music.cpp's URL player.
 //
