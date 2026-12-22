@@ -19,7 +19,7 @@
 #define MINIMP3_IMPLEMENTATION
 #include "minimp3.h"
 
-#define RADIO_URL_MAX      320
+#define RADIO_URL_MAX      576
 #define RADIO_IN_BYTES     (16 * 1024)
 #define RADIO_OUT_SAMPLES  4096
 #define RADIO_MAX_RETRIES  3
@@ -478,13 +478,14 @@ static bool streamFromCdn(const char* url, const char* title) {
 // Radio: live MP3 over http or https
 // -----------------------------------------------------------------------------
 static esp_http_client_handle_t radioOpen(const char* url) {
-    esp_http_client_config_t cfg = {};
-    cfg.url               = url;
-    cfg.timeout_ms        = 8000;
-    cfg.buffer_size       = 2048;
-    cfg.buffer_size_tx    = 1024;
-    cfg.user_agent        = "Bunduq-ESP32/1.0";
-    cfg.crt_bundle_attach = esp_crt_bundle_attach;
+        esp_http_client_config_t cfg = {};
+    cfg.url                         = url;
+    cfg.timeout_ms                  = 10000;
+    cfg.buffer_size                 = 4096;
+    cfg.buffer_size_tx              = 1024;
+    cfg.user_agent                  = "Bunduq-ESP32/1.0";
+    cfg.skip_cert_common_name_check = true;
+    cfg.max_redirection_count       = 8;
 
     esp_http_client_handle_t h = esp_http_client_init(&cfg);
     if (h == nullptr) {
