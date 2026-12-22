@@ -9,6 +9,8 @@
 #include <esp_heap_caps.h>
 #include <esp_random.h>
 #include <esp_system.h>
+#include <esp_ota_ops.h>
+#include <esp_partition.h>
 #include <math.h>
 #include <atomic>
 #include "freertos/FreeRTOS.h"
@@ -124,6 +126,24 @@ static void hardRestart() {
         delay(20);                              // wait up to 3 s for release
     }
     delay(100);
+
+    // Point the bootloader back at the boot menu (factory, else ota_0). NVS is untouched.
+    const esp_partition_t* running = esp_ota_get_running_partition();
+    const esp_partition_t* menu    = esp_partition_find_first(
+        ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_FACTORY, NULL);
+    if (menu == NULL || (running != NULL && menu->address == running->address)) {
+        menu = esp_partition_find_first(
+            ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, NULL);
+    }
+    esp_err_t err = ESP_ERR_NOT_FOUND;
+    if (menu != NULL && (running == NULL || menu->address != running->address)) {
+        err = esp_ota_set_boot_partition(menu);
+    }
+    if (err != ESP_OK) {
+        Serial.printf("[BTN] boot menu not selected: %s\n", esp_err_to_name(err));
+        tftStatus("Menu not found", 0);
+        delay(1500);
+    }
 
     Serial.println("[BTN] restarting");
     pinMode(BUNDUQ_TFT_RST, OUTPUT);
@@ -475,9 +495,14 @@ static void spkTask(void* arg) {
     bool     primed      = false;
     uint32_t primeStart  = 0;
     uint32_t lastWriteMs = 0;
+    bool     refill      = false;   // ran dry mid-reply: resume on a smaller buffer
 
     for (;;) {
+        if (gConv.load() != CONV_SPEAKING) {
+            refill = false;
+        }
         if (gFlushPlayback.exchange(false)) {
+            refill = false;
             xStreamBufferReset(gPcmOut);
             haveOddByte = false;
             primed      = false;
@@ -511,7 +536,9 @@ static void spkTask(void* arg) {
         if (!primed) {
             const size_t have = xStreamBufferBytesAvailable(gPcmOut);
 
-            if (have >= PLAYBACK_PREBUFFER_BYTES) {
+            const size_t target = refill ? PLAYBACK_PREBUFFER_BYTES / 2
+                                         : PLAYBACK_PREBUFFER_BYTES;
+            if (have >= target) {
                 primed = true;
             } else if (have > 0) {
                 if (primeStart == 0) {
@@ -542,7 +569,9 @@ static void spkTask(void* arg) {
 
         size_t got = xStreamBufferReceive(gPcmOut, buf + off,
                                           SPK_CHUNK_SAMPLES * sizeof(int16_t) - off,
-                                          pdMS_TO_TICKS(50));
+                                          pdMS_TO_TICKS(
+                                              gConv.load() == CONV_SPEAKING && !gTurnComplete.load()
+                                                  ? 90 : 50));
         size_t total = got + off;
 
         if (total >= sizeof(int16_t)) {
@@ -582,6 +611,7 @@ static void spkTask(void* arg) {
         primeStart = 0;
         if (!gTurnComplete.load() && gConv.load() == CONV_SPEAKING) {
             gUnderruns.fetch_add(1);
+            refill = true;
         }
 
         spkEndTurnIfDone();
@@ -637,7 +667,7 @@ static void netTask(void* arg) {
             }
         }
 
-        geminiPoll(20);
+        geminiPoll(gConv.load() == CONV_SPEAKING ? 5 : 20);
         geminiServicePendingToolCall();
         geminiPumpMusicNotices();
         geminiPumpNewsNotices();
@@ -678,7 +708,7 @@ void setup() {
     }
 
     pinMode(BUNDUQ_BOOT_BTN_PIN, INPUT_PULLUP);
-    xTaskCreatePinnedToCore(buttonTask, "btn", 4096, NULL, 3, NULL, 1);
+    xTaskCreatePinnedToCore(buttonTask, "btn", 8192, NULL, 3, NULL, 1);
 
     Serial.println();
     Serial.println("=================================================");

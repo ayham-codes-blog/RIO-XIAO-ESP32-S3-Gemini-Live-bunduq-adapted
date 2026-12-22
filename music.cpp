@@ -10,9 +10,12 @@
 
 #include <WiFiClient.h>
 #include <esp_heap_caps.h>
-#include <esp_http_client.h>
-#include <esp_crt_bundle.h>
+#include <WiFiClientSecure.h>
+#include <strings.h>
 #include <atomic>
+
+// On-screen caption (defined in tft_display.cpp).
+void tftStatus(const char* text, uint32_t holdMs);
 
 // MP3 decoder for radio: single header from github.com/lieff/minimp3
 #define MINIMP3_ONLY_MP3
@@ -477,41 +480,202 @@ static bool streamFromCdn(const char* url, const char* title) {
 // -----------------------------------------------------------------------------
 // Radio: live MP3 over http or https
 // -----------------------------------------------------------------------------
-static esp_http_client_handle_t radioOpen(const char* url) {
-        esp_http_client_config_t cfg = {};
-    cfg.url                         = url;
-    cfg.timeout_ms                  = 10000;
-    cfg.buffer_size                 = 4096;
-    cfg.buffer_size_tx              = 1024;
-    cfg.user_agent                  = "Bunduq-ESP32/1.0";
-    cfg.skip_cert_common_name_check = true;
-    cfg.max_redirection_count       = 8;
+#define RADIO_HOP_URL_MAX   1536   // redirect targets can be longer than the queued URL
+#define RADIO_MAX_REDIRECTS 6
+#define RADIO_TIMEOUT_MS    10000
 
-    esp_http_client_handle_t h = esp_http_client_init(&cfg);
-    if (h == nullptr) {
-        return nullptr;
+struct RadioStream {
+    WiFiClient       plain;
+    WiFiClientSecure secure;
+    WiFiClient*      c         = nullptr;
+    bool             chunked   = false;
+    size_t           chunkLeft = 0;
+    size_t           length    = 0;       // body bytes; 0 = unknown (live stream)
+    int              status    = 0;
+
+    void close() {
+        plain.stop();
+        secure.stop();
+        c = nullptr;
     }
+};
 
-    for (int hop = 0; hop < 5 && !sStop.load(); hop++) {
-        if (esp_http_client_open(h, 0) != ESP_OK) break;
-        if (esp_http_client_fetch_headers(h) < 0) break;
+static void radioError(const char* why) {
+    char cap[28];
+    snprintf(cap, sizeof(cap), "Radio err %s", why);
+    Serial.printf("[RADIO] %s\n", cap);
+    tftStatus(cap, 2500);
+}
 
-        const int status = esp_http_client_get_status_code(h);
-        if (status == 200) {
-            return h;
+/** Turn a Location: value (absolute or relative) into an absolute URL in `url`. */
+static bool applyLocation(char* url, const char* loc) {
+    static char next[RADIO_HOP_URL_MAX];
+    const char* auth = strstr(url, "://");
+    if (auth == nullptr || *loc == '\0') return false;
+    auth += 3;
+    const char*  pathAt  = auth + strcspn(auth, "/?#");
+    const size_t pathLen = strcspn(pathAt, "?#");
+
+    int n;
+    if (strncasecmp(loc, "http://", 7) == 0 || strncasecmp(loc, "https://", 8) == 0) {
+        n = snprintf(next, sizeof(next), "%s", loc);
+    } else if (loc[0] == '/' && loc[1] == '/') {               // same scheme
+        n = snprintf(next, sizeof(next), "%.*s%s", (int)(auth - 2 - url), url, loc);
+    } else if (loc[0] == '/') {                                // same host
+        n = snprintf(next, sizeof(next), "%.*s%s", (int)(pathAt - url), url, loc);
+    } else if (loc[0] == '?') {                                // same path
+        n = snprintf(next, sizeof(next), "%.*s%s", (int)(pathAt + pathLen - url), url, loc);
+    } else {                                                   // relative to the directory
+        size_t dir = pathLen;
+        while (dir > 0 && pathAt[dir - 1] != '/') dir--;
+        n = snprintf(next, sizeof(next), "%.*s%s%s", (int)(pathAt + dir - url), url,
+                     dir == 0 ? "/" : "", loc);
+    }
+    if (n <= 0 || (size_t)n >= sizeof(next)) return false;
+    strlcpy(url, next, RADIO_HOP_URL_MAX);
+    return true;
+}
+
+/** Connect, follow redirects and leave the stream at the first body byte. */
+static bool radioOpen(RadioStream& r, const char* startUrl, size_t from) {
+    static char url[RADIO_HOP_URL_MAX];        // only musicTask uses these
+    static char loc[RADIO_HOP_URL_MAX];
+    static char line[RADIO_HOP_URL_MAX + 16];
+    static char req[RADIO_HOP_URL_MAX + 384];
+    strlcpy(url, startUrl, sizeof(url));
+
+    for (int hop = 0; hop <= RADIO_MAX_REDIRECTS && !sStop.load(); hop++) {
+        r.close();
+        const bool tls  = strncasecmp(url, "https://", 8) == 0;
+        const char* p   = url + (tls ? 8 : 7);
+        const size_t hl = strcspn(p, "/?#");
+        char host[192];
+        if (hl == 0 || hl >= sizeof(host)) {
+            radioError("bad URL");
+            return false;
         }
-        if (status != 301 && status != 302 && status != 303
-            && status != 307 && status != 308) {
-            Serial.printf("[RADIO] HTTP %d\n", status);
+        memcpy(host, p, hl);
+        host[hl] = '\0';
+
+        const char* path    = p + hl;
+        const int   pathLen = (int)strcspn(path, "#");
+        char hostHdr[192];
+        strlcpy(hostHdr, host, sizeof(hostHdr));
+        uint16_t port  = tls ? 443 : 80;
+        char*    colon = strchr(host, ':');
+        if (colon != nullptr) {
+            *colon = '\0';
+            port   = (uint16_t)atoi(colon + 1);
+        }
+
+        bool up;
+        if (tls) {
+            r.secure.setInsecure();
+            r.secure.setHandshakeTimeout(12);                  // seconds
+            up  = r.secure.connect(host, port, RADIO_TIMEOUT_MS);
+            r.c = &r.secure;
+        } else {
+            up  = r.plain.connect(host, port, RADIO_TIMEOUT_MS);
+            r.c = &r.plain;
+        }
+        if (!up) {
+            radioError(tls ? "TLS connect" : "connect");
+            return false;
+        }
+
+        // HTTP/1.0 asks the server not to use chunked encoding
+        char range[40] = "";
+        if (from > 0) {
+            snprintf(range, sizeof(range), "Range: bytes=%lu-\r\n", (unsigned long)from);
+        }
+        const int n = snprintf(req, sizeof(req),
+            "GET %s%.*s HTTP/1.0\r\nHost: %s\r\nUser-Agent: Bunduq-ESP32/1.0\r\n"
+            "Accept: */*\r\n%sConnection: close\r\n\r\n",
+            *path == '/' ? "" : "/", pathLen, path, hostHdr, range);
+        if (n <= 0 || (size_t)n >= sizeof(req) || r.c->print(req) == 0) {
+            radioError("send");
+            return false;
+        }
+
+        const uint32_t deadline = millis() + RADIO_TIMEOUT_MS;
+        size_t len = 0;
+        if (!readLine(*r.c, line, sizeof(line), &len, deadline)) {
+            radioError("no reply");
+            return false;
+        }
+        const char* sp = strchr(line, ' ');                    // also "ICY 200 OK"
+        r.status    = sp != nullptr ? atoi(sp + 1) : 0;
+        r.chunked   = false;
+        r.chunkLeft = 0;
+        r.length    = 0;
+        loc[0]      = '\0';
+
+        for (;;) {
+            if (!readLine(*r.c, line, sizeof(line), &len, deadline)) {
+                radioError("headers");
+                return false;
+            }
+            if (len == 0) break;
+            if (strncasecmp(line, "Location:", 9) == 0) {
+                const char* v = line + 9;
+                while (*v == ' ') v++;
+                if (len + 1 >= sizeof(line)) {
+                    radioError("long URL");
+                    return false;
+                }
+                strlcpy(loc, v, sizeof(loc));
+            } else if (strncasecmp(line, "Content-Length:", 15) == 0) {
+                r.length = strtoul(line + 15, nullptr, 10);
+            } else if (strncasecmp(line, "Transfer-Encoding:", 18) == 0) {
+                r.chunked = strstr(line + 18, "chunked") != nullptr;
+            }
+        }
+
+        if (r.status == 200 || r.status == 206) return true;
+        if (r.status != 301 && r.status != 302 && r.status != 303
+            && r.status != 307 && r.status != 308) {
+            char why[16];
+            snprintf(why, sizeof(why), "HTTP %d", r.status);
+            radioError(why);
+            return false;
+        }
+        if (!applyLocation(url, loc)) {
+            radioError("redirect");
+            return false;
+        }
+    }
+    if (!sStop.load()) radioError("redirects");
+    return false;
+}
+
+/** Blocking read of body bytes. Returns 0 at end of stream, stall or stop. */
+static int radioRead(RadioStream& r, uint8_t* dst, size_t max) {
+    if (r.chunked && r.chunkLeft == 0) {
+        char   line[32];
+        size_t len = 0;
+        const uint32_t deadline = millis() + RADIO_TIMEOUT_MS;
+        do {                                        // skips the CRLF after a chunk
+            if (!readLine(*r.c, line, sizeof(line), &len, deadline)) return 0;
+        } while (len == 0);
+        r.chunkLeft = strtoul(line, nullptr, 16);
+        if (r.chunkLeft == 0) return 0;
+    }
+    if (r.chunked && max > r.chunkLeft) max = r.chunkLeft;
+
+    const uint32_t t0 = millis();
+    while (!sStop.load() && millis() - t0 < RADIO_TIMEOUT_MS) {
+        if (r.c->available() > 0) {
+            const int rd = r.c->read(dst, max);
+            if (rd > 0) {
+                if (r.chunked) r.chunkLeft -= (size_t)rd;
+                return rd;
+            }
+        } else if (!r.c->connected()) {
             break;
         }
-        esp_http_client_set_redirection(h);
-        esp_http_client_close(h);
+        delay(2);
     }
-
-    esp_http_client_close(h);
-    esp_http_client_cleanup(h);
-    return nullptr;
+    return 0;
 }
 
 /** Linear resample to SPK_SAMPLE_RATE, keeping phase across frames. */
@@ -549,35 +713,66 @@ static void waitForReplyToEnd() {
 static void streamRadio(const char* url) {
     waitForReplyToEnd();
 
-    uint32_t retries  = 0;
+    uint32_t retries   = 0;
     bool     playedAny = false;
+    bool     finished  = false;    // a file (podcast, track) played to its end
+    size_t   offset    = 0;        // body bytes received, for resuming a file
+    RadioStream r;
 
-    while (!sStop.load() && retries <= RADIO_MAX_RETRIES) {
-        esp_http_client_handle_t h = radioOpen(url);
-        if (h == nullptr) {
+    while (!sStop.load() && !finished && retries <= RADIO_MAX_RETRIES) {
+        if (!radioOpen(r, url, offset)) {
+            r.close();
             retries++;
             delay(500);
             continue;
         }
+        if (r.status != 206) offset = 0;       // server started from the beginning
+        const size_t total = r.length > 0 ? offset + r.length : 0;
 
         mp3dec_init(sMp3);
-        size_t  have    = 0;
-        size_t  skipped = 0;
-        float   phase   = 0.0f;
-        int16_t prev    = 0;
+        size_t  have     = 0;
+        size_t  skipped  = 0;
+        size_t  tagLeft  = 0;      // ID3 tag (cover art) still to discard
+        bool    checkTag = offset == 0;
+        bool    eof      = false;
+        float   phase    = 0.0f;
+        int16_t prev     = 0;
 
         while (!sStop.load()) {
-            if (have < RADIO_IN_BYTES / 2) {
+            if (!eof && have < RADIO_IN_BYTES / 2) {
                 const size_t room = RADIO_IN_BYTES - have;
-                const int rd = esp_http_client_read(h, (char*)sMp3In + have,
-                                                    room > 2048 ? 2048 : room);
+                const int rd = radioRead(r, sMp3In + have, room > 2048 ? 2048 : room);
                 if (rd <= 0) {
-                    break;
+                    eof = true;            // still decode what is buffered
+                    continue;
                 }
-                have += (size_t)rd;
+                offset += (size_t)rd;
+                have   += (size_t)rd;
+                if (tagLeft > 0) {
+                    const size_t drop = tagLeft < have ? tagLeft : have;
+                    have    -= drop;
+                    tagLeft -= drop;
+                    memmove(sMp3In, sMp3In + drop, have);
+                }
+                if (checkTag && have >= 10) {
+                    checkTag = false;
+                    if (memcmp(sMp3In, "ID3", 3) == 0) {
+                        tagLeft = 10 + (((size_t)(sMp3In[6] & 0x7F) << 21)
+                                        | ((size_t)(sMp3In[7] & 0x7F) << 14)
+                                        | ((size_t)(sMp3In[8] & 0x7F) << 7)
+                                        |  (size_t)(sMp3In[9] & 0x7F));
+                        const size_t drop = tagLeft < have ? tagLeft : have;
+                        have    -= drop;
+                        tagLeft -= drop;
+                        memmove(sMp3In, sMp3In + drop, have);
+                    }
+                }
                 if (have < 4096) {
                     continue;
                 }
+            }
+            if (eof && have == 0) {
+                break;
             }
 
             mp3dec_frame_info_t info;
@@ -606,8 +801,8 @@ static void streamRadio(const char* url) {
                 skipped = 0;
             } else {
                 skipped += used;
-                if (skipped > 64 * 1024) {
-                    Serial.println("[RADIO] not an MP3 stream");
+                if (skipped > 256 * 1024) {
+                    radioError("not MP3");
                     break;
                 }
             }
@@ -617,12 +812,15 @@ static void streamRadio(const char* url) {
             vTaskDelay(1);
         }
 
-        esp_http_client_close(h);
-        esp_http_client_cleanup(h);
+        r.close();
         if (!sStop.load()) {
-            retries++;
-            Serial.printf("[RADIO] stream broke (attempt %u)\n", (unsigned)retries);
-            delay(500);
+            if (playedAny && total > 0 && offset >= total) {
+                finished = true;
+            } else {
+                retries++;
+                Serial.printf("[RADIO] stream broke (attempt %u)\n", (unsigned)retries);
+                delay(500);
+            }
         }
     }
 
@@ -630,7 +828,8 @@ static void streamRadio(const char* url) {
     sActive.store(false);
     hideStripIfIdle();
 
-    if (!sStop.load()) {
+    if (!sStop.load() && !finished) {
+        if (!playedAny && (r.status == 200 || r.status == 206)) radioError("no audio");
         postNotice(playedAny ? "The radio connection was lost."
                              : "That radio station could not be played.");
     }

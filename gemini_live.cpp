@@ -33,6 +33,7 @@
 // On-screen progress caption (defined in tft_display.cpp).
 // holdMs = 0 keeps it until the next call.
 void tftStatus(const char* text, uint32_t holdMs);
+void tftSetEmotion(const char* name);   // also in tft_display.cpp
 
 // bunduqRadioPlayUrl() is declared in gemini_live.h and DEFINED in music.cpp
 // (it copies the URL, queues it for musicTask and returns without blocking).
@@ -605,11 +606,14 @@ static bool fetchSession(String& host, String& path) {
     path += token;
 
     // Keep RIO's echo-tuned VAD, context compression and resumption
+    // to<JsonObject>() clears the object, so read the Worker's value first
+    const int silenceMs =
+        setup["realtimeInputConfig"]["automaticActivityDetection"]["silenceDurationMs"] | 380;
     JsonObject vad = setup["realtimeInputConfig"]["automaticActivityDetection"].to<JsonObject>();
     vad["startOfSpeechSensitivity"] = VAD_START_SENSITIVITY;
     vad["endOfSpeechSensitivity"]   = VAD_END_SENSITIVITY;
     vad["prefixPaddingMs"]          = VAD_PREFIX_PADDING_MS;
-    vad["silenceDurationMs"]        = VAD_SILENCE_DURATION_MS;
+    vad["silenceDurationMs"]        = silenceMs;
 
     setup["contextWindowCompression"]["triggerTokens"] = 104857;
     setup["contextWindowCompression"]["slidingWindow"]["targetTokens"] = 52428;
@@ -780,9 +784,7 @@ static void handleLocalOrQueue(const ToolCall& c) {
     // Device-only tools: no round trip (set_emotion precedes every reply)
     if (strcmp(c.name, "set_emotion") == 0) {
         const char* e = args["emotion"] | "neutral";
-        if (!strcmp(e, "surprised") || !strcmp(e, "curious")) {
-            oledTriggerTool(OLED_TOOL_CAPTURE);   // wide eyes
-        }
+        tftSetEmotion(e);
         sendToolResponse(c.id, c.name, true, "ok");
         return;
     }

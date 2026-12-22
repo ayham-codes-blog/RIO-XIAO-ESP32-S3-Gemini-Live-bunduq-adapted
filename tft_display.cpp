@@ -62,8 +62,9 @@ static inline uint16_t C(uint8_t r, uint8_t g, uint8_t b) {
 #define EYE_R        30
 #define STRIPS       10                 // vertical slices that make the slantable upper lid
 
-#define FRAME_MS          50            // ~20 fps
-#define FRAME_PLAYING_MS  100           // ~10 fps while audio plays, so SPI never starves I2S
+#define FRAME_MS          33            // up to ~30 fps
+#define FRAME_PLAYING_MS  50            // up to ~20 fps while audio plays
+#define T_EMOTION         5000          // face hold; extended while speaking
 #define SPLASH_MS         1600
 #define LOG_MS            2000
 #define STICKY            UINT32_MAX
@@ -311,6 +312,9 @@ struct State {
     uint32_t    toolStart;
     bool        toolArmed;
 
+    uint8_t     emotion;                       // Emo value from set_emotion
+    uint32_t    emotionUntil;                  // 0 = none
+
     uint32_t    textUntil;
     char        lines[LOG_LINES][LOG_COLS + 1];
 
@@ -357,9 +361,11 @@ struct Pose {
     float lb = 0;                 // lower lid cover (fraction of eye height)
     float scr = 1;                // right-eye scale
     float r = 0, g = 0, b = 0;
+    bool  heart = false;          // "love": heart-shaped eyes
 };
 
-enum Emo { EMO_NONE = 0, EMO_HAPPY, EMO_SURPRISED };
+enum Emo { EMO_NONE = 0, EMO_HAPPY, EMO_SURPRISED, EMO_SAD, EMO_ANGRY, EMO_LOVE,
+           EMO_SLEEPY, EMO_CURIOUS };
 
 static float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 static void  setRgb(Pose& p, int r, int g, int b) { p.r = (float)r; p.g = (float)g; p.b = (float)b; }
@@ -424,6 +430,36 @@ static Pose targetPose(OledEyeMode mode, bool radio, Emo emo, float lvl, float t
         p.w *= 1.12f;
         p.h *= 1.28f;
         setRgb(p, 175, 228, 255);                  // almost white-blue
+    } else if (emo == EMO_SAD) {
+        p.lto = 0.40f;                             // outer corners droop
+        p.lti = 0.02f;
+        p.lb  = 0.0f;
+        p.h  *= 0.86f;
+        p.dy += 10.0f;
+        setRgb(p, 55, 140, 215);
+    } else if (emo == EMO_ANGRY) {
+        p.lto = 0.0f;
+        p.lti = 0.48f;                             // inner corners pressed down
+        if (p.lb < 0.12f) p.lb = 0.12f;
+        p.h  *= 0.88f;
+        setRgb(p, 40, 160, 255);
+    } else if (emo == EMO_LOVE) {
+        p.heart = true;
+        p.w  *= 1.12f;
+        p.lb  = 0.0f;
+        setRgb(p, 120, 208, 255);
+    } else if (emo == EMO_SLEEPY) {
+        p.lto = 0.52f;                             // heavy, level lids
+        p.lti = 0.46f;
+        p.h  *= 0.90f;
+        p.dy += 7.0f;
+        setRgb(p, 55, 135, 205);
+    } else if (emo == EMO_CURIOUS) {
+        p.h  *= 1.12f;
+        p.scr = 0.72f;                             // one eye smaller
+        p.dx -= 10.0f;
+        p.dy -= 6.0f;
+        setRgb(p, 105, 205, 255);
     }
     return p;
 }
@@ -434,6 +470,7 @@ static void easePose(Pose& c, const Pose& t, float k) {
     c.lto += (t.lto - c.lto) * k;  c.lti += (t.lti - c.lti) * k;
     c.lb += (t.lb - c.lb) * k;  c.scr += (t.scr - c.scr) * k;
     c.r += (t.r - c.r) * k;  c.g += (t.g - c.g) * k;  c.b += (t.b - c.b) * k;
+    c.heart = t.heart;
 }
 
 // =============================================================================
@@ -470,6 +507,19 @@ static void drawEyes(const Pose& P, float bs, float ls, float ly, bool dots, flo
 
         const int iw = (int)lroundf(w), ih = (int)lroundf(h);
         const int x  = (int)lroundf(cx - w * 0.5f), y = (int)lroundf(cy - h * 0.5f);
+        if (P.heart) {
+            const float hr   = fminf(w * 0.27f, h * 0.27f);
+            const float topY = cy - h * 0.14f;
+            fb.fillCircle((int)lroundf(cx - hr * 0.88f), (int)lroundf(topY), (int)lroundf(hr), col);
+            fb.fillCircle((int)lroundf(cx + hr * 0.88f), (int)lroundf(topY), (int)lroundf(hr), col);
+            const int sideY = (int)lroundf(topY + hr * 0.48f);
+            fb.fillTriangle((int)lroundf(cx - hr * 1.76f), sideY,
+                            (int)lroundf(cx + hr * 1.76f), sideY,
+                            (int)lroundf(cx), (int)lroundf(cy + h * 0.40f), col);
+            fb.fillRect((int)lroundf(cx - hr * 0.88f), (int)lroundf(topY),
+                        (int)lroundf(hr * 1.76f), sideY - (int)lroundf(topY) + 1, col);
+            continue;
+        }
         int rad = (int)lroundf(EYE_R * ls);
         if (rad > iw / 2) rad = iw / 2;
         if (rad > ih / 2) rad = ih / 2;
@@ -672,6 +722,13 @@ static void tftTask(void*) {
             if (sState.toolArmed && (now - sState.toolStart) >= T_TOOL) {
                 sState.toolArmed = false;
             }
+            if (sState.emotionUntil != 0) {
+                if (sState.mode == OLED_MODE_SPEAKING) {
+                    sState.emotionUntil = now + 1500;          // keep it for the whole reply
+                } else if ((int32_t)(now - sState.emotionUntil) >= 0) {
+                    sState.emotionUntil = 0;
+                }
+            }
             S = sState;
             xSemaphoreGive(sLock);
         } else {
@@ -697,7 +754,9 @@ static void tftTask(void*) {
         const bool radio    = S.musicOn && S.mode == OLED_MODE_IDLE;
 
         Emo emo = EMO_NONE;
-        if (toolOn) {
+        if (S.emotionUntil != 0 && S.emotion != EMO_NONE) {
+            emo = (Emo)S.emotion;
+        } else if (toolOn) {
             emo = (S.tool == OLED_TOOL_IMAGE || S.tool == OLED_TOOL_CAPTURE) ? EMO_SURPRISED : EMO_HAPPY;
         } else if (S.pomoDone) {
             emo = EMO_HAPPY;
@@ -820,7 +879,9 @@ static void tftTask(void*) {
             sFpsStamp   = now;
         }
 
-        vTaskDelay(pdMS_TO_TICKS(audioBusy ? FRAME_PLAYING_MS : FRAME_MS));
+        const uint32_t frameMs = audioBusy ? FRAME_PLAYING_MS : FRAME_MS;
+        const uint32_t spent   = millis() - now;        // count the render time in the period
+        vTaskDelay(pdMS_TO_TICKS(spent + 2 < frameMs ? frameMs - spent : 2));
     }
 }
 
@@ -899,6 +960,27 @@ void oledTriggerTool(OledEyeTool tool) {
         sState.toolStart = millis();
         sState.toolArmed = true;
         sState.textUntil = 0;
+        xSemaphoreGive(sLock);
+    }
+}
+
+/** Face for the model's set_emotion call. Unknown names mean neutral. */
+void tftSetEmotion(const char* name) {
+    if (!sReady || name == nullptr) {
+        return;
+    }
+    static const struct { const char* n; Emo e; } kMap[] = {
+        {"happy", EMO_HAPPY},   {"sad", EMO_SAD},       {"surprised", EMO_SURPRISED},
+        {"angry", EMO_ANGRY},   {"love", EMO_LOVE},     {"sleepy", EMO_SLEEPY},
+        {"curious", EMO_CURIOUS},
+    };
+    Emo e = EMO_NONE;
+    for (const auto& m : kMap) {
+        if (strcmp(name, m.n) == 0) e = m.e;
+    }
+    if (xSemaphoreTake(sLock, pdMS_TO_TICKS(10)) == pdTRUE) {
+        sState.emotion      = (uint8_t)e;
+        sState.emotionUntil = (e == EMO_NONE) ? 0 : millis() + T_EMOTION;
         xSemaphoreGive(sLock);
     }
 }
