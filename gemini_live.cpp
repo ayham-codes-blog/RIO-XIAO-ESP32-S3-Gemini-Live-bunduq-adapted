@@ -605,14 +605,15 @@ static bool fetchSession(String& host, String& path) {
         return false;
     }
 
-    const char* slash = strchr(wsUrl + 6, '/');
-    if (slash == nullptr) {
-        liveFail("Token bad ws_url");
-        return false;
-    }
-    host = String(wsUrl + 6).substring(0, slash - (wsUrl + 6));
-    path = slash;
-    path += "?access_token=";
+    String workerBase = BUNDUQ_WORKER_URL;
+    while (workerBase.endsWith("/")) workerBase.remove(workerBase.length() - 1);
+    if (workerBase.startsWith("https://")) workerBase.remove(0, 8);
+    else if (workerBase.startsWith("http://")) workerBase.remove(0, 7);
+    const int baseSlash = workerBase.indexOf('/');
+    host = (baseSlash >= 0) ? workerBase.substring(0, baseSlash) : workerBase;
+    path = "/live?device_token=";
+    path += BUNDUQ_DEVICE_TOKEN;
+    path += "&access_token=";
     path += token;
 
     // Keep RIO's echo-tuned VAD, context compression and resumption
